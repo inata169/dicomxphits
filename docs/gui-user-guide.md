@@ -65,7 +65,7 @@ The standard profile expects this layout below the selected PHITS installation f
 
 ```text
 <PHITS installation folder>\
-├─ bin\phits335_win_openmp.exe
+├─ bin\phits_openmp_win.exe
 └─ utility\RTphits\
    ├─ RTphits_win.bat
    ├─ data\HumanVoxelTable.data
@@ -128,7 +128,7 @@ compatibility claim.
 
 1. Open **1 CT2PHITS** in the left sidebar.
 2. Select **Tool settings • Show saved paths**.
-3. For a normal installation, select **Standard PHITS 3.35-style layout**.
+3. For a normal installation, select **Standard PHITS 3.37-style layout**.
 4. Under **PHITS installation folder**, select the top-level PHITS directory.
 5. Confirm that **RTDOSE template** points to:
 
@@ -137,7 +137,7 @@ compatibility claim.
    ```
 
 6. Select **Validate and save setup**.
-7. Setup is complete when the status reads `Ready — phits-3.35-windows`.
+7. Setup is complete when the status reads `Ready — phits-3.37-windows`.
 8. Select **Tool settings • Back to case setup**.
 
 This setup validation checks required paths only. It does not run PHITS or another external tool.
@@ -406,7 +406,7 @@ shows the saved and planned batch counts, the original exit code, the
 failure evidence, and the unavailable final geometry diagnostics. Export
 requires a complete matching tally snapshot from exactly one batch before
 the planned total, with its restart seed matching the start of the final
-batch. Two forms of PHITS 3.35 Windows OpenMP evidence qualify:
+batch. Two forms of PHITS 3.37 Windows OpenMP evidence qualify:
 
 - A recorded stack overflow (`0xC00000FD`) with the last batch reported.
 - Another nonzero exit from the PHITS process, with stdout, stderr and

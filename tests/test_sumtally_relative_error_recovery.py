@@ -68,7 +68,12 @@ def _deck() -> str:
     )
 
 
-def _tally(values: list[float], *, role: str = "dose") -> bytes:
+def _tally(
+    values: list[float],
+    *,
+    role: str = "dose",
+    phits_version: str = "3.37",
+) -> bytes:
     rows = [
         "[ T-Deposit ]",
         _header(output=True, epsout=None),
@@ -94,7 +99,7 @@ def _tally(values: list[float], *, role: str = "dose") -> bytes:
                 f"#   z = ( {zlo:.4E} - {zhi:.4E} )",
                 f"'no. ={index:3d},  iz ={index:3d}'",
                 "msuc: {Synthetic retained recovery fixture}",
-                r"msdl: {\it calculated by \PHITS  3.35}",
+                rf"msdl: {{\it calculated by \PHITS  {phits_version}}}",
                 "#  ny =   1   nx =   2",
                 "# ( ( data(x,y), x = 1, nx ), y = ny, 1, -1 )",
                 "",
@@ -120,6 +125,7 @@ def _workspace(
     monkeypatch: pytest.MonkeyPatch,
     *,
     workspace_include: bool = False,
+    phits_version: str = "3.37",
 ) -> tuple[Path, Path]:
     root = tmp_path / "workspace"
     analysis = root / "analysis"
@@ -144,7 +150,7 @@ def _workspace(
         sumtally_text += "infl:{../CTmaterial.dat}\n"
     sumtally_input.write_text(sumtally_text, encoding="utf-8")
     dose = sumtally / "dose.out"
-    dose.write_bytes(_tally([10.0, 8.0, 6.0, 4.0]))
+    dose.write_bytes(_tally([10.0, 8.0, 6.0, 4.0], phits_version=phits_version))
 
     bound_manifest_sha256 = manifest_sha256(manifest)
     generation = {
@@ -215,7 +221,7 @@ def _workspace(
     (staging / sumtally_input.name).write_bytes(sumtally_input.read_bytes())
     (staging / dose.name).write_bytes(dose.read_bytes())
     phits_error_output_path(staging / dose.name).write_bytes(
-        _tally([0.1, 0.2, 0.3, 0.4], role="error")
+        _tally([0.1, 0.2, 0.3, 0.4], role="error", phits_version=phits_version)
     )
     return root, staging
 
@@ -732,3 +738,36 @@ def test_preview_rejects_non_explicit_or_linked_staging(
         pytest.skip("directory symlink creation is unavailable")
     with pytest.raises(ValueError, match="symbolic link|reparse point"):
         recovery.preview_sumtally_relative_error_recovery(root, link)
+
+
+def test_legacy_phits_335_recovery_receipt_remains_valid_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, staging = _workspace(tmp_path, monkeypatch, phits_version="3.35")
+    (root / "analysis/segment_preflight.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+
+    preview = recovery.preview_sumtally_relative_error_recovery(root, staging)
+    assert (
+        preview["plan"]["retained_pair"]["semantics"]
+        == structure_relative_error.LEGACY_PAIR_SEMANTICS
+    )
+    receipt = recovery.apply_sumtally_relative_error_recovery(
+        root,
+        staging,
+        expected_plan_sha256=preview["recovery_plan_sha256"],
+    )
+    assert (
+        receipt["pair_evidence"]["semantics"]
+        == "phits_3_35_sumtally_isumtally_2_relative_error_v1"
+    )
+    monkeypatch.setattr(
+        prepare_rtdose,
+        "validate_sumtally_manifest_binding",
+        recovery.validate_sumtally_manifest_binding,
+    )
+    resolved, _ = recovery.resolved_combined_relative_error_evidence(root)
+    assert resolved["semantics"] == structure_relative_error.LEGACY_PAIR_SEMANTICS
+    assert structure_relative_error._current_combined_source(root)[4] == resolved

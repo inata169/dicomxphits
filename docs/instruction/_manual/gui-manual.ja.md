@@ -53,12 +53,12 @@ py -3.12 -m venv .venv
 ### ツール設定
 
 1. `1 CT2PHITS` → `Tool settings • Show saved paths`を開きます。
-2. 通常は`Standard PHITS 3.35-style layout`を選び、`PHITS installation folder`にPHITSの最上位フォルダを指定します。
+2. 通常は`Standard PHITS 3.37-style layout`を選び、`PHITS installation folder`にPHITSの最上位フォルダを指定します。
 3. `RTDOSE template`に公開テンプレート`templates\phits2dicom_rtdose_template.dcm`を指定します。
-4. `Validate and save setup`を押し、標準構成では`Ready — phits-3.35-windows`を確認します。
+4. `Validate and save setup`を押し、標準構成では`Ready — phits-3.37-windows`を確認します。
 5. `Tool settings • Back to case setup`で戻ります。
 
-標準構成はPHITSルートの`bin\phits335_win_openmp.exe`、`utility\RTphits\RTphits_win.bat`、`utility\RTphits\data\HumanVoxelTable.data`、`utility\RTphits\bin\phits2dicom_win.exe`を想定します。異なる構成は`Custom layout (advanced)`で表示される各パスを明示します。設定検証だけでは外部計算を実行しません。
+標準構成はPHITSルートの`bin\phits_openmp_win.exe`、`utility\RTphits\RTphits_win.bat`、`utility\RTphits\data\HumanVoxelTable.data`、`utility\RTphits\bin\phits2dicom_win.exe`を想定します。異なる構成は`Custom layout (advanced)`で表示される各パスを明示します。設定検証だけでは外部計算を実行しません。
 
 ![ツール設定（合成データ）](screenshots/02-tool-settings.jpg)
 

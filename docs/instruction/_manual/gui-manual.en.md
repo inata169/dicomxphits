@@ -53,12 +53,12 @@ Close the window after the active stage finishes. Normal closure is rejected whi
 ### Tool settings
 
 1. Open `1 CT2PHITS` → `Tool settings • Show saved paths`.
-2. Normally select `Standard PHITS 3.35-style layout` and point `PHITS installation folder` at the top-level PHITS directory.
+2. Normally select `Standard PHITS 3.37-style layout` and point `PHITS installation folder` at the top-level PHITS directory.
 3. Set `RTDOSE template` to the public `templates\phits2dicom_rtdose_template.dcm`.
-4. Click `Validate and save setup`; the standard layout should report `Ready — phits-3.35-windows`.
+4. Click `Validate and save setup`; the standard layout should report `Ready — phits-3.37-windows`.
 5. Return through `Tool settings • Back to case setup`.
 
-The standard profile expects `bin\phits335_win_openmp.exe`, `utility\RTphits\RTphits_win.bat`, `utility\RTphits\data\HumanVoxelTable.data` and `utility\RTphits\bin\phits2dicom_win.exe` below the PHITS root. For a different layout, use `Custom layout (advanced)` and supply the displayed paths explicitly. Setup validation alone does not execute external calculations.
+The standard profile expects `bin\phits_openmp_win.exe`, `utility\RTphits\RTphits_win.bat`, `utility\RTphits\data\HumanVoxelTable.data` and `utility\RTphits\bin\phits2dicom_win.exe` below the PHITS root. For a different layout, use `Custom layout (advanced)` and supply the displayed paths explicitly. Setup validation alone does not execute external calculations.
 
 ![Tool settings using synthetic data](screenshots/02-tool-settings.jpg)
 

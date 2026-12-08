@@ -8,9 +8,9 @@ from typing import Mapping
 TOOL_PROFILE_STANDARD = "standard"
 TOOL_PROFILE_CUSTOM = "custom"
 TOOL_PROFILE_MODES = (TOOL_PROFILE_STANDARD, TOOL_PROFILE_CUSTOM)
-STANDARD_WINDOWS_LAYOUT_ID = "phits-3.35-windows"
+STANDARD_WINDOWS_LAYOUT_ID = "phits-3.37-windows"
 
-PHITS_EXECUTABLE_RELATIVE = Path("bin") / "phits335_win_openmp.exe"
+PHITS_EXECUTABLE_RELATIVE = Path("bin") / "phits_openmp_win.exe"
 RTPHITS_ROOT_RELATIVE = Path("utility") / "RTphits"
 RTPHITS_BATCH_RELATIVE = Path("RTphits_win.bat")
 RTPHITS_HU_TABLE_RELATIVE = Path("data") / "HumanVoxelTable.data"

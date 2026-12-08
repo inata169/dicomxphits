@@ -1,4 +1,4 @@
-"""Read-only, independent PHITS 3.35 combined-dose ROI summaries.
+"""Read-only, independent PHITS 3.37 (and legacy PHITS 3.35) combined-dose ROI summaries.
 
 The only repository import is the bounded, GUI-independent tally format parser.
 Run from this checkout with Python 3.12 and NumPy; no package installation or
@@ -30,13 +30,17 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dicomxphits.phits_observation_format import (  # noqa: E402
-    MAX_TALLY_BYTES, Mesh, _sumtally_output_fields, mesh_from_fields,
-    paired_sumtally_values,
+    MAX_TALLY_BYTES, PHITS_VERSION_335, PHITS_VERSION_337, Mesh,
+    _sumtally_output_fields, mesh_from_fields, paired_sumtally_values_with_version,
 )
 from dicomxphits.sumtally_inputs import plan_mu_normalization_evidence  # noqa: E402
 
 SCHEMA = "dicomxphits_standalone_phits_roi_statistics_v1"
 FRAME = "phits_iec_fixed_cm_isocenter_anchored"
+PAIR_SEMANTICS_BY_PHITS_VERSION = {
+    PHITS_VERSION_337: "phits_3_37_sumtally_isumtally_2_relative_error_v1",
+    PHITS_VERSION_335: "phits_3_35_sumtally_isumtally_2_relative_error_v1",
+}
 MAX_JSON = 4 * 1024 * 1024
 MAX_MASK = 256 * 1024 * 1024
 MAX_CASES = 100
@@ -234,12 +238,13 @@ def close_printed(a: float, b: float) -> bool:
 
 
 def phits_six_digits(a: float, b: float) -> bool:
-    """PHITS 3.35 echoes Sumtally weights and sumfactor with six digits."""
+    """PHITS 3.37 (and 3.35) echoes Sumtally weights and sumfactor with six digits."""
     return a == float(f"{b:.6g}")
 
 
 def validate_evidence(manifest: dict, generation: dict, execution: dict,
-                      dose_sha: str, error_sha: str, metadata: dict, mesh: Mesh) -> None:
+                      dose_sha: str, error_sha: str, metadata: dict, mesh: Mesh,
+                      *, phits_version: str | None = None) -> None:
     need(manifest.get("schema_version") == "segment_manifest_v2" and
          manifest.get("workflow_mode") == "full_plan", "unsupported manifest")
     need(generation.get("schema_version") == "dicomxphits_public_sumtally_generation_v1" and
@@ -325,8 +330,13 @@ def validate_evidence(manifest: dict, generation: dict, execution: dict,
                 "minimum_cm": minimum, "maximum_cm": maximum, "bin_count": count,
                 "spacing_cm": (maximum-minimum)/count,
             }
+        expected_semantics = (
+            {PAIR_SEMANTICS_BY_PHITS_VERSION[phits_version]}
+            if phits_version is not None
+            else set(PAIR_SEMANTICS_BY_PHITS_VERSION.values())
+        )
         need(pair.get("schema_version") == "dicomxphits_sumtally_relative_error_pair_v1" and
-             pair.get("semantics") == "phits_3_35_sumtally_isumtally_2_relative_error_v1" and
+             pair.get("semantics") in expected_semantics and
              pair.get("validated") is True and pair.get("dose_sha256") == dose_sha and
              pair.get("error_sha256") == error_sha and
              pair.get("sum_input_sha256") == execution.get("sum_input_sha256") and
@@ -336,7 +346,7 @@ def validate_evidence(manifest: dict, generation: dict, execution: dict,
              "combined error evidence mismatch")
 
 
-def parse_pair(dose_raw: bytes, error_raw: bytes) -> tuple[Mesh, np.ndarray, np.ndarray, dict]:
+def _parse_pair_with_version(dose_raw: bytes, error_raw: bytes) -> tuple[Mesh, np.ndarray, np.ndarray, dict, str]:
     try:
         header = dose_raw.split(b"#newpage:", 1)[0].decode("ascii").replace("\r\n", "\n")
         match = re.search(r"(?m)^\s*file\s*=\s*(\S+)", header)
@@ -346,13 +356,20 @@ def parse_pair(dose_raw: bytes, error_raw: bytes) -> tuple[Mesh, np.ndarray, np.
         raise AnalysisError("unsupported combined dose header") from exc
     try:
         mesh = mesh_from_fields(fields, epsout=None)
-        values, errors, metadata = paired_sumtally_values(dose_raw, error_raw, mesh, time.monotonic() + 120)
+        values, errors, metadata, phits_version = paired_sumtally_values_with_version(
+            dose_raw, error_raw, mesh, time.monotonic() + 120
+        )
     except Exception as exc:
         raise AnalysisError(f"invalid combined pair: {exc}") from exc
     # PHITS prints each xy page in descending y and ascending x order.
     nx, ny, nz = mesh.counts
     values = values.reshape(nz, ny, nx)[:, ::-1, :].transpose(2, 1, 0).copy()
     errors = errors.reshape(nz, ny, nx)[:, ::-1, :].transpose(2, 1, 0).copy()
+    return mesh, values, errors, metadata, phits_version
+
+
+def parse_pair(dose_raw: bytes, error_raw: bytes) -> tuple[Mesh, np.ndarray, np.ndarray, dict]:
+    mesh, values, errors, metadata, _phits_version = _parse_pair_with_version(dose_raw, error_raw)
     return mesh, values, errors, metadata
 
 
@@ -517,13 +534,13 @@ def analyse(case: dict) -> dict:
     manifest = json_object(raw["manifest"], "manifest")
     generation = json_object(raw["generation"], "generation")
     execution = json_object(raw["execution"], "execution")
-    mesh, values, errors, metadata = parse_pair(raw["dose"], raw["error"])
+    mesh, values, errors, metadata, phits_version = _parse_pair_with_version(raw["dose"], raw["error"])
     dose_name = PurePosixPath(selected["dose"]).name
     need(dose_name == mesh.file and
          PurePosixPath(selected["error"]).name == dose_name.removesuffix(".out") + "_err.out",
          "selected combined pair names mismatch")
     validate_evidence(manifest, generation, execution, digest(raw["dose"]),
-                      digest(raw["error"]), metadata, mesh)
+                      digest(raw["error"]), metadata, mesh, phits_version=phits_version)
     kind = case.get("region_type", "sphere")
     need(kind in {"sphere", "structure", "rtstruct"}, "invalid region type")
     if kind == "sphere":

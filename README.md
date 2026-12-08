@@ -1,4 +1,4 @@
-﻿# dicomxphits
+# dicomxphits
 
 dicomxphits is an education and research workflow for preparing strict
 fixed-field 3D-CRT PHITS inputs from DICOM RT Plans and for controlling the
@@ -420,18 +420,18 @@ The workflow must keep these paths separate:
 
 The guided Windows GUI normally derives these separate runtime paths from one
 `PHITS installation folder`. Its initial supported standard profile is the
-PHITS 3.35-style Windows layout:
+PHITS 3.37-style Windows layout:
 
 ```text
 <PHITS installation folder>/
-├─ bin/phits335_win_openmp.exe
+├─ bin/phits_openmp_win.exe
 └─ utility/RTphits/
    ├─ RTphits_win.bat
    ├─ data/HumanVoxelTable.data
    └─ bin/phits2dicom_win.exe
 ```
 
-The standard profile selects the PHITS 3.35 OpenMP executable and the exact
+The standard profile selects the PHITS 3.37 OpenMP executable and the exact
 Windows phits2dicom executable. Linux and macOS phits2dicom files distributed
 beside it do not create an ambiguity. The GUI checks only these bounded
 relative paths and does not run an external tool during setup validation. A
@@ -569,7 +569,7 @@ Stale success summaries are retained for audit but do not enable **Run RTDOSE**.
 
 ### Export research RT Dose from a saved partial PHITS tally
 
-Use this workflow for a non-patient phantom when PHITS 3.35 Windows OpenMP
+Use this workflow for a non-patient phantom when PHITS 3.37 Windows OpenMP
 reports the last planned batch and exits with a recorded stack overflow
 (`0xC00000FD`) or another nonzero code with bound logs showing that all
 configured OpenMP workers entered finalization after that batch. The case
@@ -615,7 +615,7 @@ output are read-only derived values. The GUI does not recursively scan for
 DICOM, search the computer for installations, run setup-time external tools,
 or bypass the explicit non-patient confirmation. Use **Custom layout
 (advanced)** only when the installed distribution does not match the displayed
-PHITS 3.35-style relative layout.
+PHITS 3.37-style relative layout.
 
 Before **Prepare workspace**, the Workspace page exposes `maxcas` (histories
 per batch), `maxbch` (batches), and OpenMP threads. Their defaults are
@@ -643,7 +643,7 @@ inclusive voxel-centre convention, limits, evidence, and downstream guards.
 
 ## Independent PHITS ROI Statistics GUI
 
-The standalone ROI tool analyses a **completed** PHITS 3.35 T-Deposit xyz/xy
+The standalone ROI tool analyses a **completed** PHITS 3.37 (or legacy PHITS 3.35) T-Deposit xyz/xy
 `isumtally=2` Sumtally combined dose and its matching relative-error output.
 It does not run PHITS, Sumtally, or DICOM conversion, and it does not change
 the guided workflow's completion state. From the repository root on Windows,

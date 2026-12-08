@@ -626,7 +626,7 @@ def write_standard_tool_layout(root: Path) -> dict[str, Path]:
     rtphits_root = write_dir(root / "utility" / "RTphits")
     return {
         "root": write_dir(root),
-        "phits": write_file(root / "bin" / "phits335_win_openmp.exe"),
+        "phits": write_file(root / "bin" / "phits_openmp_win.exe"),
         "rtphits": rtphits_root,
         "batch": write_file(rtphits_root / "RTphits_win.bat"),
         "table": write_file(rtphits_root / "data" / "HumanVoxelTable.data"),
@@ -792,7 +792,7 @@ def test_missing_sumtally_summary_has_existing_case_recovery_guidance() -> None:
     assert "No such file" not in message
 
 
-def test_standard_tool_profile_resolves_approved_phits_335_layout(
+def test_standard_tool_profile_resolves_approved_phits_337_layout(
     tmp_path: Path,
 ) -> None:
     layout = write_standard_tool_layout(tmp_path / "phits")
@@ -800,6 +800,7 @@ def test_standard_tool_profile_resolves_approved_phits_335_layout(
     resolution = resolve_standard_tool_profile(layout["root"])
 
     assert resolution.ready is True
+    assert resolution.layout_id == "phits-3.37-windows"
     assert resolution.layout_id == STANDARD_WINDOWS_LAYOUT_ID
     assert resolution.phits_root_folder == str(layout["root"].resolve())
     assert resolution.rtphits_root == str(layout["rtphits"].resolve())
@@ -807,6 +808,35 @@ def test_standard_tool_profile_resolves_approved_phits_335_layout(
     assert resolution.phits2dicom_executable_path == str(
         layout["phits2dicom"].resolve()
     )
+
+
+@pytest.mark.parametrize(
+    "fallback_name",
+    ["phits_win.exe", "phits335_win_openmp.exe"],
+)
+def test_standard_tool_profile_rejects_missing_openmp_even_with_serial_or_legacy(
+    tmp_path: Path,
+    fallback_name: str,
+) -> None:
+    layout = write_standard_tool_layout(tmp_path / "phits")
+    layout["phits"].unlink()
+    write_file(layout["root"] / "bin" / fallback_name)
+
+    resolution = resolve_standard_tool_profile(layout["root"])
+
+    assert resolution.ready is False
+    assert resolution.ready_for_stage("run_segments") is False
+    assert resolution.ready_for_stage("run_sumtally") is False
+    assert "phits_openmp_win.exe" in "\n".join(
+        issue.message for issue in resolution.issues
+    )
+
+
+def test_gui_source_uses_standard_phits_337_layout_label() -> None:
+    source = (PUBLIC_SRC / "dicomxphits" / "gui.py").read_text(encoding="utf-8")
+
+    assert 'text="Standard PHITS 3.37-style layout"' in source
+    assert "Standard PHITS 3.35-style layout" not in source
 
 
 def test_standard_tool_profile_ignores_other_platform_converter_siblings(
@@ -835,7 +865,7 @@ def test_missing_rtphits_folder_disables_ct2phits_and_rtdose(
     tmp_path: Path,
 ) -> None:
     root = write_dir(tmp_path / "phits")
-    write_file(root / "bin" / "phits335_win_openmp.exe")
+    write_file(root / "bin" / "phits_openmp_win.exe")
 
     resolution = resolve_standard_tool_profile(root)
 
@@ -866,7 +896,7 @@ def test_standard_profile_rejects_rtphits_symlink_escape(
     tmp_path: Path,
 ) -> None:
     root = write_dir(tmp_path / "selected-phits")
-    write_file(root / "bin" / "phits335_win_openmp.exe")
+    write_file(root / "bin" / "phits_openmp_win.exe")
     utility = write_dir(root / "utility")
     outside = write_standard_tool_layout(tmp_path / "outside-phits")["rtphits"]
     try:
@@ -2718,3 +2748,96 @@ def test_gui_stage_execution_guard_prevents_overlapping_stages() -> None:
     guard.finish()
     guard.begin("prepare_workspace")
     assert guard.active_stage == "prepare_workspace"
+
+
+def test_gui_settings_preserve_legacy_phits_335_layout_as_custom(
+    tmp_path: Path,
+) -> None:
+    root = write_dir(tmp_path / "phits-335")
+    rtphits_root = write_dir(root / "utility" / "RTphits")
+    phits_335 = write_file(root / "bin" / "phits335_win_openmp.exe")
+    write_file(rtphits_root / "RTphits_win.bat")
+    write_file(rtphits_root / "data" / "HumanVoxelTable.data")
+    phits2dicom = write_file(rtphits_root / "bin" / "phits2dicom_win.exe")
+    defaults_path = tmp_path / "dicomxphits.gui.local.json"
+    legacy_payload = {
+        "phits_root_folder": str(root),
+        "rtphits_root": str(rtphits_root),
+        "phits_executable_path": str(phits_335),
+        "phits2dicom_executable_path": str(phits2dicom),
+    }
+    defaults_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    values = _default_values(defaults_path)
+    resolution = resolve_tool_profile(values)
+
+    assert values["tool_profile_mode"] == TOOL_PROFILE_CUSTOM
+    assert values["phits_executable_path"] == str(phits_335)
+    assert values["custom_phits_executable_path"] == str(phits_335)
+    assert resolution.ready is True
+    assert json.loads(defaults_path.read_text(encoding="utf-8")) == legacy_payload
+
+
+@pytest.mark.parametrize(
+    "semantics,expected_valid",
+    [
+        ("phits_3_37_sumtally_isumtally_2_relative_error_v1", True),
+        ("phits_3_35_sumtally_isumtally_2_relative_error_v1", True),
+        ("phits_3_36_sumtally_isumtally_2_relative_error_v1", False),
+    ],
+)
+def test_gui_sumtally_binding_accepts_337_and_legacy_335_semantics(
+    tmp_path: Path,
+    semantics: str,
+    expected_valid: bool,
+) -> None:
+    workspace = tmp_path / "workspace"
+    analysis = workspace / "analysis"
+    segments = workspace / "segments"
+    analysis.mkdir(parents=True)
+    segments.mkdir()
+    manifest = {"segments": [{"segment_id": "seg_001"}]}
+    (segments / "segment_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    manifest_digest = gui_module.manifest_sha256(manifest)
+    normalization = {"validated": True}
+    generation = {
+        "stage_status": "success",
+        "manifest_sha256": manifest_digest,
+        "sum_input_sha256": "1" * 64,
+        "sumtally_input_sha256": "2" * 64,
+        "sumtally_normalization": gui_module.ACTIVE_TREATMENT_SUMTALLY_NORMALIZATION,
+        "sumtally_normalization_evidence": normalization,
+        "segment_output_evidence": [],
+        "wrapper_include_evidence": [],
+    }
+    execution = {
+        **generation,
+        "expected_sumtally_output_updated_by_run": True,
+        "expected_sumtally_output_sha256": "3" * 64,
+        "combined_relative_error_evidence": {
+            "schema_version": "dicomxphits_sumtally_relative_error_pair_v1",
+            "semantics": semantics,
+            "dose_path": str(workspace / "sumtally" / "dose.out"),
+            "dose_sha256": "3" * 64,
+            "error_path": str(workspace / "sumtally" / "dose_err.out"),
+            "error_sha256": "4" * 64,
+            "sum_input_sha256": generation["sum_input_sha256"],
+            "mesh_geometry_sha256": "5" * 64,
+            "cell_count": 4,
+            "pair_metadata_sha256": "6" * 64,
+            "validated": True,
+        },
+    }
+    (analysis / "sumtally_generation_summary.json").write_text(
+        json.dumps(generation), encoding="utf-8"
+    )
+    (analysis / "sumtally_execution_summary.json").write_text(
+        json.dumps(execution), encoding="utf-8"
+    )
+    binding = gui_module._current_sumtally_binding(
+        workspace,
+        require_combined_error=True,
+    )
+    assert (binding is not None) is expected_valid

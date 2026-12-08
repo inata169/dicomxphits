@@ -10,9 +10,15 @@ from pathlib import Path
 from dicomxphits.phits_geometry_diagnostics import GEOMETRY_DIAGNOSTIC_LABELS
 from dicomxphits.phits_observation_format import (
     MAX_TALLY_BYTES,
+    PHITS_VERSION_335,
+    PHITS_VERSION_337,
+    ObservationError,
+    _MSDL_PHITS_RE,
     assignments,
+    extract_msdl_phits_version,
     number,
     paired_tally_values,
+    parse_phits_out_version,
     parse_restart_metadata,
     prepared_contract,
 )
@@ -20,6 +26,7 @@ from dicomxphits.phits_terminal_evidence import (
     MAX_INPUT_BYTES,
     MAX_LOG_BYTES,
     OPENMP_335,
+    OPENMP_337,
     PHASE,
     SCHEMA as TERMINAL_SCHEMA,
     is_post_batch_exit,
@@ -121,12 +128,22 @@ def _bound_bytes(root, record, guard, maximum_bytes):
     return raw
 
 
-def _validate_depth_tally(raw, prepared, relative, expected_metadata, planned):
+def _validate_depth_tally(raw, prepared, relative, expected_metadata, planned, *, expected_version):
     text = raw.decode("ascii").replace("\r\n", "\n")
     body, separator, restart = text.partition(RESTART_MARKER)
     header, page, data = body.partition("#newpage:\n")
     if not separator or not page or not header.startswith("[ T-Deposit ]\n"):
         raise ValueError("Unsupported retained depth tally format")
+    if expected_version == PHITS_VERSION_337:
+        try:
+            extract_msdl_phits_version(data, frozenset({PHITS_VERSION_337}))
+        except ObservationError as exc:
+            raise ValueError("Retained depth tally does not prove supported PHITS 3.37 identity") from exc
+    elif _MSDL_PHITS_RE.search(data):
+        try:
+            extract_msdl_phits_version(data, frozenset({PHITS_VERSION_335}))
+        except ObservationError as exc:
+            raise ValueError("Retained depth tally conflicts with legacy PHITS 3.35 receipt") from exc
     fields = assignments(header.split("\n", 1)[1])
     if any(fields.get(key) != prepared.get(key) for key in
            ("file", "axis", "mesh", "unit", "part", "material", "output")):
@@ -215,7 +232,8 @@ def _validate_terminal_record(root, primary, result, retained, log_record, log_t
     return {"route": "bound_post_batch", "phase": PHASE, "terminal_evidence": record}
 
 
-def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = False) -> RetainedSnapshot:
+def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = False,
+                     verifying_receipt: bool = False) -> RetainedSnapshot:
     summary, summary_sha = _stable_json(root / SUMMARY, guard=guard, label="PHITS execution")
     manifest, manifest_sha = _stable_json(root / MANIFEST, guard=guard, label="segment manifest")
     validate_manifest_for_sumtally(manifest)
@@ -250,11 +268,15 @@ def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = 
 
     binding = summary["execution_binding"]
     validate_binding(root, manifest, binding, local_only=True)
-    if (
-        Path((binding["tool"] or {}).get("executable") or "").name.lower() != OPENMP_335
-        or {item["path"] for item in binding["preparation"]} != set(PREPARATION_FILES)
-    ):
-        raise ValueError("Required PHITS 3.35 OpenMP preparation or executable evidence is missing")
+    if {item["path"] for item in binding["preparation"]} != set(PREPARATION_FILES):
+        raise ValueError("Required PHITS 3.37 OpenMP preparation or executable evidence is missing")
+    exe_name = Path((binding["tool"] or {}).get("executable") or "").name.lower()
+    if exe_name == OPENMP_337:
+        expected_version = PHITS_VERSION_337
+    elif (verifying_receipt or legacy_receipt) and exe_name == OPENMP_335:
+        expected_version = PHITS_VERSION_335
+    else:
+        raise ValueError("Required PHITS 3.37 OpenMP preparation or executable evidence is missing")
     validate_results(root, summary)
     validate_parent(root, summary)
     require_current_result(root, summary)
@@ -320,6 +342,13 @@ def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = 
     mesh, runtime = prepared_contract(input_text, primary_relative)
     maxcas, planned = runtime["maxcas"], runtime["maxbch"]
     log_text = _bound_bytes(root, log, guard, MAX_LOG_BYTES).decode("utf-8", "replace")
+    if expected_version == PHITS_VERSION_337:
+        if parse_phits_out_version(log_text) != PHITS_VERSION_337:
+            raise ValueError("PHITS log does not prove supported PHITS 3.37 identity")
+    else:
+        versions = re.findall(r"Version\s*=\s*(\S+)", log_text)
+        if versions and versions != ["3.350"]:
+            raise ValueError("PHITS log version conflicts with legacy PHITS 3.35 receipt")
     batch_seed = _last_batch_seed(log_text, planned, maxcas)
     if stack_overflow:
         failure_evidence = {"route": "recorded_stack_overflow", "phase": "unavailable"}
@@ -329,6 +358,7 @@ def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = 
         _bound_bytes(root, retained_outputs[primary_relative], guard, MAX_TALLY_BYTES),
         _bound_bytes(root, retained_outputs[error_relative], guard, MAX_TALLY_BYTES),
         mesh, maxcas, time.monotonic() + 60, live_maxbch=planned, live_numeric=True,
+        allowed_versions=frozenset({expected_version}),
     )
     saved = metadata["resc3"]
     if metadata["istdev"] != 1 or saved <= 0 or saved != planned - 1 or metadata["bitrseed"] != batch_seed:
@@ -343,7 +373,8 @@ def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = 
         if len(prepared) != 1:
             raise ValueError("Additional tally has no unambiguous prepared input")
         _validate_depth_tally(_bound_bytes(root, retained_outputs[relative], guard, MAX_TALLY_BYTES),
-                              prepared[0], relative, metadata, planned)
+                              prepared[0], relative, metadata, planned,
+                              expected_version=expected_version)
     primary_path = _path(root, retained_outputs[primary_relative]["path"], guard)
     mesh_binding = segment_tally_geometry_binding([primary_path])
     validate_calculation_tally_geometry_binding(manifest, mesh_binding)

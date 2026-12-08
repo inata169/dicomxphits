@@ -28,6 +28,7 @@ from dicomxphits.sumtally_relative_error_recovery import (
 )
 from dicomxphits.structure_relative_error import (
     CONTRACT_VERSION,
+    LEGACY_PAIR_SEMANTICS,
     NON_CLINICAL_LABEL,
     PAIR_SEMANTICS,
     StructureRelativeErrorUnavailable,
@@ -113,7 +114,7 @@ def _deck() -> str:
     )
 
 
-def _tally(role: str, values: list[float]) -> bytes:
+def _tally(role: str, values: list[float], *, phits_version: str = "3.37") -> bytes:
     nx, ny, nz = MESH.counts
     rows = [
         "[ T-Deposit ]",
@@ -140,7 +141,7 @@ def _tally(role: str, values: list[float]) -> bytes:
                 f"#   z = ( {zlo + (index - 1) * dz:.4E} - {zlo + index * dz:.4E} )",
                 f"'no. ={index:3d},  iz ={index:3d}'",
                 "msuc: {Authored completed fixture}",
-                r"msdl: {\it calculated by \PHITS  3.35}",
+                rf"msdl: {{\it calculated by \PHITS  {phits_version}}}",
                 f"#  ny = {ny:3d}   nx = {nx:3d}",
                 "# ( ( data(x,y), x = 1, nx ), y = ny, 1, -1 )",
                 "",
@@ -218,6 +219,7 @@ def test_validate_and_promote_combined_sumtally_error_pair(tmp_path: Path) -> No
     assert result.returncode == 0
     assert geometry_error is None and geometry["matches_segment_tallies"] is True
     assert pair_error is None
+    assert PAIR_SEMANTICS == "phits_3_37_sumtally_isumtally_2_relative_error_v1"
     assert pair["semantics"] == PAIR_SEMANTICS
     assert pair["dose_path"] == str(dose_output.resolve())
     assert pair["error_path"] == str(error_output.resolve())
@@ -1352,3 +1354,123 @@ def test_relocation_rebinds_only_combined_pair_paths(tmp_path: Path) -> None:
     assert evidence["dose_path"] == str(current / "sumtally" / "dose.out")
     assert evidence["error_path"] == str(current / "sumtally" / "dose_err.out")
     assert evidence["dose_sha256"] == "1" * 64
+
+
+def test_combined_pair_accepts_legacy_335_read_only_and_rejects_mixed_versions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dicomxphits.prepare_rtdose as prepare_rtdose
+    import dicomxphits.sumtally_relative_error_recovery as recovery
+
+    sum_input = tmp_path / "sum.inp"
+    sum_input.write_text(_deck(), encoding="utf-8")
+    (tmp_path / "sumtally.inp").write_text(
+        "sumtally start\nsumtally end\n",
+        encoding="utf-8",
+    )
+    dose_output = tmp_path / "dose.out"
+    error_output = tmp_path / "dose_err.out"
+    dose_output.write_bytes(_tally("dose", [10.0, 8.0, 6.0, 4.0], phits_version="3.35"))
+    error_output.write_bytes(_tally("error", [0.1, 0.0, 0.3, 0.2], phits_version="3.35"))
+
+    legacy_pair = validate_combined_tally_pair(
+        dose_path=dose_output,
+        error_path=error_output,
+        sum_input_path=sum_input,
+        expected_geometry=GEOMETRY,
+    )
+    assert legacy_pair["semantics"] == LEGACY_PAIR_SEMANTICS
+    assert LEGACY_PAIR_SEMANTICS == "phits_3_35_sumtally_isumtally_2_relative_error_v1"
+
+    error_output.write_bytes(_tally("error", [0.1, 0.0, 0.3, 0.2], phits_version="3.37"))
+    with pytest.raises(StructureRelativeErrorUnavailable):
+        validate_combined_tally_pair(
+            dose_path=dose_output,
+            error_path=error_output,
+            sum_input_path=sum_input,
+            expected_geometry=GEOMETRY,
+        )
+
+    dose_output.write_bytes(_tally("dose", [10.0, 8.0, 6.0, 4.0], phits_version="3.36"))
+    error_output.write_bytes(_tally("error", [0.1, 0.0, 0.3, 0.2], phits_version="3.36"))
+    with pytest.raises(StructureRelativeErrorUnavailable):
+        validate_combined_tally_pair(
+            dose_path=dose_output,
+            error_path=error_output,
+            sum_input_path=sum_input,
+            expected_geometry=GEOMETRY,
+        )
+
+    # Verify _current_combined_source accepts matching legacy 3.35 direct evidence
+    # read-only and fails closed if recorded semantics disagree with the tally files.
+    workspace = tmp_path / "ws"
+    analysis = workspace / "analysis"
+    sumtally = workspace / "sumtally"
+    segments = workspace / "segments"
+    analysis.mkdir(parents=True)
+    sumtally.mkdir()
+    segments.mkdir()
+    ws_sum_input = sumtally / "sum.inp"
+    ws_sum_input.write_text(_deck(), encoding="utf-8")
+    (sumtally / "sumtally.inp").write_text("sumtally start\nsumtally end\n", encoding="utf-8")
+    ws_dose = sumtally / "dose.out"
+    ws_error = sumtally / "dose_err.out"
+    ws_dose.write_bytes(_tally("dose", [10.0, 8.0, 6.0, 4.0], phits_version="3.35"))
+    ws_error.write_bytes(_tally("error", [0.1, 0.0, 0.3, 0.2], phits_version="3.35"))
+    ws_pair = validate_combined_tally_pair(
+        dose_path=ws_dose,
+        error_path=ws_error,
+        sum_input_path=ws_sum_input,
+        expected_geometry=GEOMETRY,
+    )
+    manifest = {"schema_version": "synthetic_manifest_v1"}
+    (segments / "segment_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (analysis / "segment_preflight.json").write_text("{}\n", encoding="utf-8")
+    manifest_digest = gui_module.manifest_sha256(manifest)
+    generation = {
+        "stage_status": "success",
+        "workspace_root": str(workspace.resolve()),
+        "manifest_sha256": manifest_digest,
+        "sum_input_sha256": module.file_sha256(ws_sum_input),
+        "sumtally_input_sha256": module.file_sha256(sumtally / "sumtally.inp"),
+        "segment_output_evidence": [],
+        "wrapper_include_evidence": [],
+        "outputs": {
+            "sum_input": str(ws_sum_input.resolve()),
+            "sumtally_input": str((sumtally / "sumtally.inp").resolve()),
+            "sumtally_output": str(ws_dose.resolve()),
+        },
+    }
+    execution = {
+        **{k: v for k, v in generation.items() if k != "outputs"},
+        "expected_sumtally_output_updated_by_run": True,
+        "expected_sumtally_output_sha256": ws_pair["dose_sha256"],
+        "combined_relative_error_evidence": ws_pair,
+    }
+    gen_path = analysis / "sumtally_generation_summary.json"
+    exec_path = analysis / "sumtally_execution_summary.json"
+    gen_path.write_text(json.dumps(generation), encoding="utf-8")
+    exec_bytes = json.dumps(execution).encode("utf-8")
+    exec_path.write_bytes(exec_bytes)
+    binding = {
+        "manifest_sha256": manifest_digest,
+        "sum_input_sha256": generation["sum_input_sha256"],
+        "sumtally_input_sha256": generation["sumtally_input_sha256"],
+        "sumtally_output_path": str(ws_dose.resolve()),
+        "sumtally_output_sha256": ws_pair["dose_sha256"],
+        "tally_geometry_binding": {"mesh_geometry": GEOMETRY},
+    }
+    monkeypatch.setattr(prepare_rtdose, "validate_sumtally_manifest_binding", lambda **_kw: binding)
+    monkeypatch.setattr(recovery, "validate_sumtally_manifest_binding", lambda **_kw: binding)
+    _dose, _error, _mesh, _bind, current_pair, _ctrl = module._current_combined_source(workspace)
+    assert current_pair == ws_pair
+    assert exec_path.read_bytes() == exec_bytes
+
+    execution["combined_relative_error_evidence"] = {
+        **ws_pair,
+        "semantics": PAIR_SEMANTICS,
+    }
+    exec_path.write_text(json.dumps(execution), encoding="utf-8")
+    with pytest.raises(StructureRelativeErrorUnavailable, match="stale or mismatched"):
+        module._current_combined_source(workspace)

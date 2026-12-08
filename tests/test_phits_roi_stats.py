@@ -23,7 +23,8 @@ roi = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(roi)
 
 
-def tally(mesh: Mesh, role: str, values: np.ndarray, weight: float = 2.0) -> bytes:
+def tally(mesh: Mesh, role: str, values: np.ndarray, weight: float = 2.0,
+          *, phits_version: str = "3.37") -> bytes:
     nx, ny, nz = mesh.counts
     rows = ["[ T-Deposit ]", "title = Synthetic combined dose", "mesh = xyz"]
     for axis, (lo, hi), n in zip("xyz", mesh.bounds, mesh.counts):
@@ -45,7 +46,7 @@ def tally(mesh: Mesh, role: str, values: np.ndarray, weight: float = 2.0) -> byt
         rows += [f"#   no. ={index:3d}   iz  ={index:3d}   part. = all",
                  f"#   z = ( {zlo+(index-1)*dz:.4E} - {zlo+index*dz:.4E} )",
                  f"'no. ={index:3d},  iz ={index:3d}'",
-                 "msuc: {Synthetic fixture}", r"msdl: {\it calculated by \PHITS  3.35}",
+                 "msuc: {Synthetic fixture}", rf"msdl: {{\it calculated by \PHITS  {phits_version}}}",
                  f"#  ny = {ny:3d}   nx = {nx:3d}",
                  "# ( ( data(x,y), x = 1, nx ), y = ny, 1, -1 )", "",
                  f"hc:  y = {yh-dy/2:.7g} to {yl+dy/2:.7g} by {dy:.7g} ; x = {xl+dx/2:.7g} to {xh-dx/2:.7g} by {dx:.7g} ;",
@@ -58,7 +59,8 @@ def tally(mesh: Mesh, role: str, values: np.ndarray, weight: float = 2.0) -> byt
 
 
 def fixture(tmp_path: Path, mesh: Mesh, values: np.ndarray, errors: np.ndarray,
-            *, zip_mode: bool = False, retained: bool = False) -> dict:
+            *, zip_mode: bool = False, retained: bool = False,
+            phits_version: str = "3.37") -> dict:
     manifest = {"schema_version": "segment_manifest_v2", "workflow_mode": "full_plan",
                 "segments": [{"segment_mu": 2.0, "mu_weight": 2.0,
                               "beam_number": 1, "delivery_type": "3dcrt",
@@ -81,8 +83,8 @@ def fixture(tmp_path: Path, mesh: Mesh, values: np.ndarray, errors: np.ndarray,
               "tally_geometry_binding": {"mesh_geometry": geometry},
               "rt_dose_conversion_hint": hint, "sum_input_sha256": "a"*64,
               "sumtally_input_sha256": "b"*64}
-    dose = tally(mesh, "dose", values)
-    error = tally(mesh, "error", errors)
+    dose = tally(mesh, "dose", values, phits_version=phits_version)
+    error = tally(mesh, "error", errors, phits_version=phits_version)
     generation = {**common, "schema_version": "dicomxphits_public_sumtally_generation_v1"}
     execution = {**common, "schema_version": "dicomxphits_public_sumtally_execution_v1",
                  "expected_sumtally_output_sha256": roi.digest(dose),
@@ -279,7 +281,7 @@ def test_direct_pair_evidence_rejects_replaced_error(tmp_path):
     execution = json.loads(execution_path.read_text())
     execution["combined_relative_error_evidence"] = {
         "schema_version": "dicomxphits_sumtally_relative_error_pair_v1",
-        "semantics": "phits_3_35_sumtally_isumtally_2_relative_error_v1",
+        "semantics": "phits_3_37_sumtally_isumtally_2_relative_error_v1",
         "validated": True, "dose_sha256": roi.digest(dose_raw),
         "error_sha256": roi.digest(error_raw),
         "sum_input_sha256": generation["sum_input_sha256"],
@@ -401,3 +403,64 @@ def test_hardlinked_input_rejected(tmp_path):
     assert alias.stat().st_nlink == 2
     with pytest.raises(roi.AnalysisError, match="linked/reparse-backed"):
         roi.stable_file(alias, 1024)
+
+
+@pytest.mark.parametrize(
+    "phits_version,semantics,expected_ok",
+    [
+        ("3.37", "phits_3_37_sumtally_isumtally_2_relative_error_v1", True),
+        ("3.35", "phits_3_35_sumtally_isumtally_2_relative_error_v1", True),
+        ("3.37", "phits_3_35_sumtally_isumtally_2_relative_error_v1", False),
+        ("3.35", "phits_3_37_sumtally_isumtally_2_relative_error_v1", False),
+    ],
+)
+def test_version_and_semantics_binding_for_337_and_legacy_335(
+    tmp_path: Path,
+    phits_version: str,
+    semantics: str,
+    expected_ok: bool,
+):
+    mesh = Mesh("Synthetic combined dose", "dose.out", (2, 2, 1),
+                ((-.2, .2), (-.2, .2), (-.2, .2)))
+    case = fixture(tmp_path, mesh, np.ones(mesh.counts), np.ones(mesh.counts) * .1,
+                   phits_version=phits_version)
+    case["radius_cm"] = .19
+    source = Path(case["source"])
+    dose_raw = (source / case["dose"]).read_bytes()
+    error_raw = (source / case["error"]).read_bytes()
+    _mesh, _values, _errors, metadata = roi.parse_pair(dose_raw, error_raw)
+    generation = json.loads((source / case["generation"]).read_text())
+    geometry = generation["tally_geometry_binding"]["mesh_geometry"]
+    execution_path = source / case["execution"]
+    execution = json.loads(execution_path.read_text())
+    execution["combined_relative_error_evidence"] = {
+        "schema_version": "dicomxphits_sumtally_relative_error_pair_v1",
+        "semantics": semantics,
+        "validated": True,
+        "dose_sha256": roi.digest(dose_raw),
+        "error_sha256": roi.digest(error_raw),
+        "sum_input_sha256": generation["sum_input_sha256"],
+        "mesh_geometry_sha256": tally_mesh_geometry_sha256(geometry),
+        "cell_count": mesh.cells,
+        "pair_metadata_sha256": roi.canonical_manifest_digest(metadata),
+    }
+    execution_path.write_text(json.dumps(execution))
+    if expected_ok:
+        assert roi.analyse(case)["status"] == "ok"
+    else:
+        with pytest.raises(roi.AnalysisError, match="combined error evidence mismatch"):
+            roi.analyse(case)
+
+
+@pytest.mark.parametrize("error_version", ["3.35", "3.36"])
+def test_mixed_or_unknown_version_pair_fails_closed(tmp_path: Path, error_version: str):
+    mesh = Mesh("Synthetic combined dose", "dose.out", (2, 2, 1),
+                ((-.2, .2), (-.2, .2), (-.2, .2)))
+    case = fixture(tmp_path, mesh, np.ones(mesh.counts), np.ones(mesh.counts) * .1)
+    case["radius_cm"] = .19
+    source = Path(case["source"])
+    (source / case["error"]).write_bytes(
+        tally(mesh, "error", np.ones(mesh.counts) * .1, phits_version=error_version)
+    )
+    with pytest.raises(roi.AnalysisError, match="invalid combined pair"):
+        roi.analyse(case)

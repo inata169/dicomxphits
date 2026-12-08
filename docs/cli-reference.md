@@ -77,7 +77,7 @@ dicomxphits-prepare-3dcrt-workspace `
   --rtplan "C:\path\to\RTphits\work\case-id\RTPLAN.dcm" `
   --workspace-root "C:\outside-repo\dicomxphits-work\case-id" `
   --phits-root-folder "C:\path\to\phits" `
-  --phits-executable-path "C:\path\to\phits\bin\phits335_win_openmp.exe" `
+  --phits-executable-path "C:\path\to\phits\bin\phits_openmp_win.exe" `
   --phits2dicom-executable-path "C:\path\to\phits\utility\RTphits\bin\phits2dicom_win.exe" `
   --maxcas 1000000 `
   --maxbch 10 `
@@ -106,7 +106,7 @@ Run the generated active segments explicitly before Sumtally:
 ```powershell
 dicomxphits-run-segments `
   --workspace-root "C:\outside-repo\dicomxphits-work\case-id" `
-  --phits-executable-path "C:\path\to\phits\bin\phits335_win_openmp.exe"
+  --phits-executable-path "C:\path\to\phits\bin\phits_openmp_win.exe"
 ```
 
 The segment runner invokes the PHITS executable using PHITS's `file = ...`
@@ -128,7 +128,7 @@ dicomxphits-generate-sumtally `
 
 dicomxphits-run-sumtally `
   --workspace-root "C:\outside-repo\dicomxphits-work\case-id" `
-  --phits-executable-path "C:\path\to\phits\bin\phits335_win_openmp.exe"
+  --phits-executable-path "C:\path\to\phits\bin\phits_openmp_win.exe"
 ```
 
 The generated Sumtally output is MU-weighted all-segments totalfield output. It

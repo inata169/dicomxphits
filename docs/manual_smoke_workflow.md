@@ -1,4 +1,4 @@
-﻿# Manual Smoke Workflow
+# Manual Smoke Workflow
 
 This guide describes the v1.1.x smoke workflow for
 `dicomxphits`. It is documentation for local validation and review. It does not
@@ -45,7 +45,7 @@ Keep these values separate:
 
 ```powershell
 $PhitsRoot = "C:\path\to\phits"
-$PhitsExe = "C:\path\to\phits\bin\phits335_win_openmp.exe"
+$PhitsExe = "C:\path\to\phits\bin\phits_openmp_win.exe"
 $RtphitsRoot = "C:\path\to\phits\utility\RTphits"
 $Phits2DicomExe = "C:\path\to\phits\utility\RTphits\bin\phits2dicom_win.exe"
 $SourceRtplan = "C:\outside-repo\non-patient-input\RTPLAN.dcm"

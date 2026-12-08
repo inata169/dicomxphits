@@ -349,6 +349,7 @@ def verify(root: Path, *, rtplan: Path, ct_reference: Path) -> dict:
         snapshot = inspect_snapshot(
             root, plan["snapshot"]["staging_directory"], guard,
             legacy_receipt=receipt["schema_version"] == LEGACY_SCHEMA,
+            verifying_receipt=True,
         )
         if snapshot.evidence != plan["snapshot"] or plan["receipt_path"] != RECEIPT.as_posix():
             raise ValueError("Research receipt no longer matches the saved tally evidence")

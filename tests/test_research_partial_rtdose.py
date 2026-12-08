@@ -15,7 +15,13 @@ from dicomxphits.gantry_geometry import (
     CURRENT_GANTRY_GEOMETRY_CONTRACT,
     GANTRY_GEOMETRY_CONTRACT_FIELD,
 )
-from dicomxphits.phits_terminal_evidence import OPENMP_335, PHASE, STACK_OVERFLOW
+from dicomxphits.phits_terminal_evidence import (
+    OPENMP_335,
+    OPENMP_337,
+    PHASE,
+    STACK_OVERFLOW,
+    capture_terminal_evidence,
+)
 from dicomxphits.prepare_3dcrt_workspace import ExternalToolPaths, write_libpath
 from dicomxphits.research_partial_rtdose import (
     LEGACY_SCHEMA, SCHEMA, ExportInputs, OUTPUT_DIRECTORY, RECEIPT, export, preview, verify,
@@ -36,7 +42,8 @@ _FINAL_STDOUT = _FINAL_BATCH + "".join(_FINAL_WORKERS)
 _SUMMARY = Path("analysis/segment_execution_summary.json")
 
 
-def case(tmp_path, *, damage=None, exit_code=STACK_OVERFLOW, stdout="", stderr=""):
+def case(tmp_path, *, damage=None, exit_code=STACK_OVERFLOW, stdout="", stderr="",
+         phits_version="3.37", executable_name=None):
     root, _ = write_workspace(tmp_path, number_of_fractions=3)
     manifest_path = root / "segments/segment_manifest.json"
     manifest = json.loads(manifest_path.read_text())
@@ -62,7 +69,8 @@ def case(tmp_path, *, damage=None, exit_code=STACK_OVERFLOW, stdout="", stderr="
 
     tools = tmp_path / "fake-tools"
     tools.mkdir()
-    exe = tools / OPENMP_335
+    exe_name = executable_name or (OPENMP_337 if phits_version == "3.37" else OPENMP_335)
+    exe = tools / exe_name
     converter = tools / "synthetic-converter.exe"
     for file in (exe, converter):
         file.write_text("synthetic identity, never executed")
@@ -72,8 +80,9 @@ def case(tmp_path, *, damage=None, exit_code=STACK_OVERFLOW, stdout="", stderr="
     write_dicom(ct)
     write_dicom(template, modality="RTDOSE")
     inputs = ExportInputs(paths, root / "RTPLAN.dcm", ct, template)
-    dose_raw = tally(histories=3).replace(b"file = dose.out", f"file = {primary}".encode())
-    error_raw = tally("error", histories=3).replace(b"file = dose.out", f"file = {primary}".encode())
+    dose_raw = tally(histories=3, phits_version=phits_version).replace(b"file = dose.out", f"file = {primary}".encode())
+    error_version = "3.35" if damage == "mixed_error_version" else phits_version
+    error_raw = tally("error", histories=3, phits_version=error_version).replace(b"file = dose.out", f"file = {primary}".encode())
     dose_raw = dose_raw.replace(b"# istdev = 2", b"# istdev = 1")
     error_raw = error_raw.replace(b"# istdev = 2", b"# istdev = 1")
     if damage == "different_weight":
@@ -87,13 +96,24 @@ def case(tmp_path, *, damage=None, exit_code=STACK_OVERFLOW, stdout="", stderr="
         rows = "-1.5000E+00 -5.0000E-01 1.0 0.1\n-5.0000E-01 5.0000E-01 2.0 0.2\n"
         if damage == "truncated_pdd":
             rows = rows.splitlines()[0] + "\n"
+        pdd_version = "3.35" if damage == "mixed_pdd_version" else phits_version
+        pdd_msdl = "" if damage == "pdd_missing_msdl" else rf"msdl: {{\it calculated by \PHITS  {pdd_version}}}" + "\n"
         (staged / pdd).write_text(
-            f"[ T-Deposit ]\n{pdd_header}#newpage:\n{rows}# Information for Restart Calculation\n{restart}"
+            f"[ T-Deposit ]\n{pdd_header}#newpage:\n{pdd_msdl}{rows}# Information for Restart Calculation\n{restart}"
         )
         batch_count = 3 if damage == "short_run" else 4
         seed = "1" * 64 if damage == "wrong_seed" else "0" * 64
-        log = "".join(f"bat[ {index} ] ncas = {index * 10}.\n bitrseed = {seed}\n"
-                      for index in range(1, batch_count + 1))
+        version_line = ""
+        if damage == "missing_phits_version":
+            version_line = ""
+        elif damage == "wrong_phits_version":
+            version_line = "Version =  3.350\n"
+        else:
+            version_line = f"Version =  {phits_version}0\n"
+        log = version_line + "".join(
+            f"bat[ {index} ] ncas = {index * 10}.\n bitrseed = {seed}\n"
+            for index in range(1, batch_count + 1)
+        )
         if damage == "known_lost":
             log += "Number of lost particles = 1 / nlost = 1000\n"
         if damage == "input_error":
@@ -180,7 +200,10 @@ def test_confirmed_export_uses_only_saved_statistics_and_reopens(tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["short_run", "wrong_seed", "known_lost",
-                                   "different_weight", "truncated_pdd", "extra_tally"])
+                                   "different_weight", "truncated_pdd", "extra_tally",
+                                   "mixed_error_version", "mixed_pdd_version",
+                                   "pdd_missing_msdl", "missing_phits_version",
+                                   "wrong_phits_version"])
 def test_ineligible_snapshot_is_read_only(tmp_path, damage):
     root, inputs, staging, _, _ = case(tmp_path, damage=damage)
     before = snapshot(root)
@@ -413,3 +436,158 @@ def test_partial_export_button_displays_the_review_or_selection_error(tmp_path, 
         assert ("OpenMP finalization was observed" if bound else "Recorded stack overflow") in message
     else:
         assert kind == "error" and "within the current workspace" in message
+
+
+@pytest.mark.parametrize("damage", ["missing_phits_version", "wrong_phits_version"])
+def test_post_batch_capture_rejects_unproven_phits_out_version(tmp_path, damage):
+    root, inputs, staging, _, failed = case(tmp_path, damage=damage, exit_code=7, stdout=_FINAL_STDOUT)
+    assert not has_partial_tally_candidate(failed)
+    assert "terminal_evidence" not in failed["segments"][0]
+    with pytest.raises(ValueError):
+        preview(root, staging, inputs)
+
+
+def test_capture_terminal_evidence_rejects_missing_or_wrong_phits_version(tmp_path):
+    staged_input = tmp_path / "phits.inp"
+    staged_input.write_text(
+        "$OMP = 2\n[ Parameters ]\n maxcas = 10\n maxbch = 1\n[ T-Deposit ]\n"
+        + header(False),
+        encoding="utf-8",
+    )
+    stdout_text = "bat[ 1] ncas = 10.\nOpenMP FINALIZE 1/ 2 @ IP(MPI)= 0\nOpenMP FINALIZE 2/ 2 @ IP(MPI)= 0\n"
+    stdout_path = tmp_path / "stdout.txt"
+    stderr_path = tmp_path / "stderr.txt"
+    stdout_path.write_bytes(stdout_text.replace("\n", os.linesep).encode("utf-8"))
+    stderr_path.write_bytes(b"")
+    phits_out = tmp_path / "phits.out"
+    result = subprocess.CompletedProcess([OPENMP_337], 7, stdout_text, "")
+    with WorkspaceOutputGuard(tmp_path) as guard:
+        for text in ("bat[ 1] ncas = 10.\n", "Version = 3.350\n"):
+            phits_out.write_text(text, encoding="utf-8")
+            raw = phits_out.read_bytes()
+            import hashlib
+            retained = {
+                "run_id": "run",
+                "segment_id": "seg",
+                "staging_directory": "analysis/.phits-segment-run-1",
+                "missing_required_outputs": [],
+                "outputs": [{
+                    "output_path": "phits.out",
+                    "path": "phits.out",
+                    "size": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }],
+            }
+            assert capture_terminal_evidence(
+                tmp_path, staged_input, "dose.out", OPENMP_337,
+                {"OMP_NUM_THREADS": "2"}, result, retained, stdout_path, stderr_path, guard,
+            ) is None
+        phits_out.write_text("Version =  3.370\n", encoding="utf-8")
+        raw = phits_out.read_bytes()
+        import hashlib
+        retained = {
+            "run_id": "run",
+            "segment_id": "seg",
+            "staging_directory": "analysis/.phits-segment-run-1",
+            "missing_required_outputs": [],
+            "outputs": [{
+                "output_path": "phits.out",
+                "path": "phits.out",
+                "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }],
+        }
+        assert capture_terminal_evidence(
+            tmp_path, staged_input, "dose.out", OPENMP_335,
+            {"OMP_NUM_THREADS": "2"}, subprocess.CompletedProcess([OPENMP_335], 7, stdout_text, ""),
+            retained, stdout_path, stderr_path, guard,
+        ) is None
+        assert capture_terminal_evidence(
+            tmp_path, staged_input, "dose.out", OPENMP_337,
+            {"OMP_NUM_THREADS": "2"}, result, retained, stdout_path, stderr_path, guard,
+        ) is not None
+
+
+def test_new_preview_rejects_unexported_legacy_phits_335_workspace(tmp_path):
+    root, inputs, staging, _, _ = case(tmp_path, phits_version="3.35")
+    with pytest.raises(ValueError, match="PHITS 3.37"):
+        preview(root, staging, inputs)
+
+
+@pytest.mark.parametrize("route", ["legacy_stack_overflow", "post_batch"])
+def test_previously_issued_phits_335_receipt_verifies_read_only(tmp_path, monkeypatch, route):
+    import dicomxphits.research_partial_tally as rpt
+    from dicomxphits.phits_observation_format import PHITS_VERSION_335
+
+    is_post_batch = route == "post_batch"
+    root, inputs, staging, _, _ = case(
+        tmp_path,
+        exit_code=7 if is_post_batch else STACK_OVERFLOW,
+        stdout=_FINAL_STDOUT if is_post_batch else "",
+        phits_version="3.35",
+    )
+    if is_post_batch:
+        # Simulate a receipt issued under the historical PHITS 3.35 post-batch contract.
+        summary_path = root / _SUMMARY
+        summary = json.loads(summary_path.read_text())
+        seg_result = summary["segments"][0]
+        import hashlib
+        stdout_path = Path(seg_result["stdout_log_path"])
+        stderr_path = Path(seg_result["stderr_log_path"])
+        phits_out_rec = next(
+            o for o in seg_result["retained_staging"]["outputs"]
+            if o["output_path"] == "phits.out"
+        )
+        stdout_bytes = stdout_path.read_bytes()
+        stderr_bytes = stderr_path.read_bytes()
+        seg_result["terminal_evidence"] = {
+            "schema_version": "dicomxphits_phits_terminal_evidence_v1",
+            "run_id": summary["run_id"],
+            "segment_id": seg_result["segment_id"],
+            "exit_code": 7,
+            "runtime": {"maxcas": 10, "maxbch": 4, "threads": 10},
+            "staging_directory": staging,
+            "logs": {
+                "stdout": {
+                    "path": stdout_path.relative_to(root).as_posix(),
+                    "size": len(stdout_bytes),
+                    "sha256": hashlib.sha256(stdout_bytes).hexdigest(),
+                },
+                "stderr": {
+                    "path": stderr_path.relative_to(root).as_posix(),
+                    "size": len(stderr_bytes),
+                    "sha256": hashlib.sha256(stderr_bytes).hexdigest(),
+                },
+                "phits_out": phits_out_rec,
+            },
+        }
+        summary_path.write_text(json.dumps(summary))
+
+    # Authorize export under a legacy 3.35 test double to obtain a previously issued receipt,
+    # then restore normal 3.37 enforcement for verify().
+    monkeypatch.setattr(rpt, "OPENMP_337", OPENMP_335)
+    monkeypatch.setattr(rpt, "PHITS_VERSION_337", PHITS_VERSION_335)
+    frozen = preview(root, staging, inputs)
+    receipt = export(root, staging, inputs, expected_digest=frozen["plan_digest"],
+                     acknowledge_research_only=True, **runners([]))
+    monkeypatch.undo()
+
+    if route == "legacy_stack_overflow":
+        receipt["plan"]["snapshot"].pop("failure_evidence")
+        receipt["schema_version"] = LEGACY_SCHEMA
+        receipt["plan_digest"] = digest_object(receipt["plan"])
+        del receipt["receipt_content_sha256"]
+        receipt["receipt_content_sha256"] = digest_object(receipt)
+        (root / RECEIPT).write_bytes(
+            (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        )
+
+    before_receipt = (root / RECEIPT).read_bytes()
+    assert verify(root, rtplan=inputs.rtplan, ct_reference=inputs.ct_reference) == receipt
+    assert (root / RECEIPT).read_bytes() == before_receipt
+
+    # Tampering a retained 3.35 log with 3.370 fails closed under verification.
+    log_path = root / receipt["plan"]["snapshot"]["phits_log"]["path"]
+    log_path.write_text(log_path.read_text().replace("3.350", "3.370"))
+    with pytest.raises(ValueError):
+        verify(root, rtplan=inputs.rtplan, ct_reference=inputs.ct_reference)
