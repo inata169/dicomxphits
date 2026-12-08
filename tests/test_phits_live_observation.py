@@ -470,13 +470,15 @@ def test_retired_worker_cannot_publish_and_stdout_prefix_is_bounded(tmp_path):
 
 
 def test_make_observer_accepts_phits_openmp_win_and_rejects_serial_or_335(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
     root = tmp_path.resolve()
     staging = root / "staging"
     staging.mkdir()
     source = staging / "input.inp"
     source.write_text(deck())
     dose = staging / "dose.out"
-    monkeypatch.setattr("dicomxphits.phits_observation.os.name", "nt")
+    monkeypatch.setattr("dicomxphits.phits_observation.os", SimpleNamespace(name="nt"))
     for rel, expected in (
         ("bin/phits_openmp_win.exe", True),
         ("bin/phits335_win_openmp.exe", False),
@@ -498,3 +500,20 @@ def test_make_observer_accepts_phits_openmp_win_and_rejects_serial_or_335(tmp_pa
         }
         observer = make_observer(root, staging, source, dose, context)
         assert (observer is not None) is expected
+
+    monkeypatch.setattr("dicomxphits.phits_observation.os", SimpleNamespace(name="posix"))
+    posix_context = {
+        "workspace_root": str(root),
+        "run_id": "owned-run",
+        "current_segment": {"segment_id": "one", "manifest_ordinal": 1, "active_ordinal": 1},
+        "execution_binding": {
+            "manifest_sha256": "0" * 64,
+            "segments": [{"segment_id": "one", "inputs": [], "writes": [], "environment_sha256": "1" * 64}],
+            "tool": {
+                "root": str(root / "phits"),
+                "executable": str(root / "phits" / "bin/phits_openmp_win.exe"),
+                "executable_sha256": "2" * 64,
+            },
+        },
+    }
+    assert make_observer(root, staging, source, dose, posix_context) is None
