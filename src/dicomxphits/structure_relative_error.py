@@ -18,8 +18,10 @@ import pydicom
 from dicomxphits.ct2phits_datfiles import RAW_CT2PHITS_NAMES
 from dicomxphits.phits_observation_format import (
     MAX_TALLY_BYTES,
+    PHITS_VERSION_335,
+    PHITS_VERSION_337,
     Mesh,
-    paired_sumtally_values,
+    paired_sumtally_values_with_version,
     prepared_sumtally_contract,
 )
 from dicomxphits.replace_ct_layer_with_water import (
@@ -40,7 +42,13 @@ from dicomxphits.sumtally_inputs import file_sha256
 SCHEMA_VERSION = "dicomxphits_structure_relative_error_v1"
 PAIR_SCHEMA_VERSION = "dicomxphits_sumtally_relative_error_pair_v1"
 CONTRACT_VERSION = "post_completion_structure_relative_error_v1"
-PAIR_SEMANTICS = "phits_3_35_sumtally_isumtally_2_relative_error_v1"
+PAIR_SEMANTICS = "phits_3_37_sumtally_isumtally_2_relative_error_v1"
+LEGACY_PAIR_SEMANTICS = "phits_3_35_sumtally_isumtally_2_relative_error_v1"
+PAIR_SEMANTICS_BY_PHITS_VERSION = {
+    PHITS_VERSION_337: PAIR_SEMANTICS,
+    PHITS_VERSION_335: LEGACY_PAIR_SEMANTICS,
+}
+SUPPORTED_PAIR_SEMANTICS = frozenset(PAIR_SEMANTICS_BY_PHITS_VERSION.values())
 THRESHOLD_FRACTION = 0.5
 THRESHOLD_RULE = "dose_greater_than_0_5_global_combined_dmax_v1"
 STATISTICS_RULE = "unweighted_rerr_percent_mean_median_linear_p95_v1"
@@ -175,7 +183,7 @@ def _read_combined_tally_pair(
             prepared_mesh.counts,
             prepared_mesh.bounds,
         )
-        dose, error, metadata = paired_sumtally_values(
+        dose, error, metadata, phits_version = paired_sumtally_values_with_version(
             dose_raw,
             error_raw,
             mesh,
@@ -189,7 +197,7 @@ def _read_combined_tally_pair(
         ) from exc
     evidence = {
         "schema_version": PAIR_SCHEMA_VERSION,
-        "semantics": PAIR_SEMANTICS,
+        "semantics": PAIR_SEMANTICS_BY_PHITS_VERSION[phits_version],
         "dose_path": str(dose_path.resolve()),
         "dose_sha256": dose_sha256,
         "error_path": str(error_path.resolve()),
@@ -210,7 +218,7 @@ def validate_combined_tally_pair(
     sum_input_path: Path,
     expected_geometry: Any,
 ) -> dict[str, Any]:
-    """Validate PHITS 3.35 combined dose/error semantics for Sumtally evidence."""
+    """Validate PHITS 3.37 (and legacy PHITS 3.35) combined dose/error semantics for Sumtally evidence."""
 
     _dose, _error, _mesh, _metadata, evidence = _read_combined_tally_pair(
         dose_path=dose_path,

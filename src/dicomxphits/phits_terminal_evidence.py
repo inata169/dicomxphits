@@ -6,10 +6,15 @@ import os
 import re
 from pathlib import Path
 
-from dicomxphits.phits_observation_format import prepared_contract
+from dicomxphits.phits_observation_format import (
+    PHITS_VERSION_337,
+    parse_phits_out_version,
+    prepared_contract,
+)
 from dicomxphits.sumtally_inputs import file_sha256
 
 OPENMP_335 = "phits335_win_openmp.exe"
+OPENMP_337 = "phits_openmp_win.exe"
 STACK_OVERFLOW = 0xC00000FD
 SCHEMA = "dicomxphits_phits_terminal_evidence_v1"
 PHASE = "openmp_finalization_observed_after_last_batch"
@@ -97,7 +102,7 @@ def require_no_recorded_phits_error(log: str) -> None:
 def capture_terminal_evidence(root, staged_input, primary, executable, environment,
                               result, retained, stdout_path, stderr_path, guard):
     """Record only supported output captured by the direct runner at child exit."""
-    if (not is_post_batch_exit(result.returncode) or Path(executable).name.lower() != OPENMP_335
+    if (not is_post_batch_exit(result.returncode) or Path(executable).name.lower() != OPENMP_337
             or getattr(result, "args", None) != [executable] or retained["missing_required_outputs"]):
         return None
     staged_input = guard.prepare(staged_input)
@@ -105,6 +110,20 @@ def capture_terminal_evidence(root, staged_input, primary, executable, environme
         return None
     _, runtime = prepared_contract(staged_input.read_text(encoding="utf-8"), primary)
     if str(runtime["threads"]) != environment.get("OMP_NUM_THREADS"):
+        return None
+    phits_out_record = next(
+        (record for record in retained["outputs"] if record.get("output_path") == "phits.out"),
+        None,
+    )
+    if phits_out_record is None:
+        return None
+    phits_out_path = guard.prepare(root / phits_out_record["path"])
+    if (phits_out_path.stat().st_size > MAX_LOG_BYTES
+            or phits_out_path.stat().st_size != phits_out_record["size"]
+            or file_sha256(phits_out_path) != phits_out_record["sha256"]):
+        return None
+    phits_out_text = phits_out_path.read_bytes().decode("utf-8", "replace")
+    if parse_phits_out_version(phits_out_text) != PHITS_VERSION_337:
         return None
     stdout, stderr = result.stdout or "", result.stderr or ""
     validate_finalization(stdout, stderr, runtime)
@@ -119,7 +138,7 @@ def capture_terminal_evidence(root, staged_input, primary, executable, environme
         if path.stat().st_size != len(expected) or file_sha256(path) != digest:
             return None
         logs[role] = {"path": path.relative_to(root).as_posix(), "size": len(expected), "sha256": digest}
-    logs["phits_out"] = next(record for record in retained["outputs"] if record["output_path"] == "phits.out")
+    logs["phits_out"] = phits_out_record
     return {
         "schema_version": SCHEMA,
         "run_id": retained["run_id"],

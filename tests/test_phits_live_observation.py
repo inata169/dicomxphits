@@ -17,8 +17,8 @@ from dicomxphits.phits_observation_format import (
     parse_batch, parse_identity, parse_tally, prepared_contract,
 )
 from dicomxphits.phits_observation import (
-    Candidate, Observer, Presentation, SCHEMA, RELATIVE_PATH, read_snapshot,
-    observation_binding,
+    Candidate, Observer, Presentation, SCHEMA, RELATIVE_PATH, make_observer,
+    read_snapshot, observation_binding,
 )
 from dicomxphits.safe_output import WorkspaceOutputGuard
 from dicomxphits.workspace_execution import WorkspaceExecutionLease, WorkspaceBusyError
@@ -40,7 +40,7 @@ def header(output=True):
     return "\n".join(rows)+"\n"
 
 
-def tally(role="dose", values=None, histories=10, seed="0"*64):
+def tally(role="dose", values=None, histories=10, seed="0"*64, phits_version="3.37"):
     values = list(values) if values is not None else ([1.0]*8 if role == "dose" else [.1]*8)
     rows = ["[ T-Deposit ]", header(), "#newpage:"]
     for index in (1, 2):
@@ -50,7 +50,7 @@ def tally(role="dose", values=None, histories=10, seed="0"*64):
             f"#   z = ( {-1.5 + index-1:.4E} - {-1.5 + index:.4E} )",
             f"'no. = {index:2d},  iz = {index:2d}'",
             "msuc: {Authored observation fixture}",
-            r"msdl: {\it calculated by \PHITS  3.35}",
+            rf"msdl: {{\it calculated by \PHITS  {phits_version}}}",
             "#  ny =   2   nx =   2",
             "# ( ( data(x,y), x = 1, nx ), y = ny, 1, -1 )", "",
             "hc:  y = 0.0000000 to -1.0000000 by 1.000000 ; x = -1.0000000 to 0.0000000 by 1.000000 ;",
@@ -134,11 +134,23 @@ def test_structural_and_pair_damage_rejected(damage):
     elif damage == "mesh":
         error = error.replace(b"nx = 2", b"nx = 3")
     elif damage == "version":
-        error = error.replace(b"3.35", b"3.37")
+        error = error.replace(b"3.37", b"3.35")
     elif damage == "legend":
         error = error.replace(b"98 99 100", b"98 99")
     with pytest.raises(ObservationError):
         paired_isocenter_error(tally(), error, MESH, 10, time.monotonic()+2)
+
+
+@pytest.mark.parametrize("version", ["3.35", "3.36", "3.38"])
+def test_live_observation_rejects_non_337_pairs(version):
+    with pytest.raises(ObservationError, match="unsupported-identity"):
+        paired_isocenter_error(
+            tally(phits_version=version),
+            tally("error", phits_version=version),
+            MESH,
+            10,
+            time.monotonic() + 2,
+        )
 
 
 def test_limits_apply_before_numeric_allocation():
@@ -157,9 +169,10 @@ def test_full_batch_and_identity_contract():
         with pytest.raises(ObservationError):
             parse_batch(invalid, 10)
     output = b"OpenMP PARALLEL PROCESS 1/ 2 @ IP(MPI)=0\nOpenMP PARALLEL PROCESS 2/ 2 @ IP(MPI)=0\n"
-    assert parse_identity(b" Version =  3.350 ", output, 2)
-    for version, stdout in ((b"Version = 3.370", output), (b"Version = 3.350", b""),
-                            (b"Version = 3.350", output.replace(b"MPI)=0", b"MPI)=1"))):
+    assert parse_identity(b" Version =  3.370 ", output, 2) == "phits-3.37-windows-openmp-xyz-xy-variance-v2"
+    for version, stdout in ((b"Version = 3.350", output), (b"", output),
+                            (b"Version = 3.370", b""),
+                            (b"Version = 3.370", output.replace(b"MPI)=0", b"MPI)=1"))):
         with pytest.raises(ObservationError):
             parse_identity(version, stdout, 2)
 
@@ -215,7 +228,7 @@ def observer_fixture(tmp_path):
     staging.mkdir()
     source = staging / "input.inp"
     source.write_text(deck())
-    (staging / "phits.out").write_text("Version = 3.350\n")
+    (staging / "phits.out").write_text("Version = 3.370\n")
     (staging / "batch.out").write_bytes(batch())
     (staging / "dose.out").write_bytes(tally())
     (staging / "dose_err.out").write_bytes(tally("error"))
@@ -409,7 +422,7 @@ def test_observation_stays_on_owner_thread_through_stop_and_retry(tmp_path, monk
         staging = Path(kwargs["cwd"])
         source = Path(kwargs["input"].strip().removeprefix("file = "))
         output = source.parent / "deposit-target-3D.out"
-        (staging/"phits.out").write_text("Version = 3.350\n")
+        (staging/"phits.out").write_text("Version = 3.370\n")
         (staging/"batch.out").write_bytes(batch(0))
         (staging/output).write_bytes(tally().replace(b"file = dose.out", ("file = " + output.as_posix()).encode()))
         (staging/output.with_name("deposit-target-3D_err.out")).write_bytes(tally("error").replace(b"file = dose.out", ("file = " + output.as_posix()).encode()))
@@ -454,3 +467,53 @@ def test_retired_worker_cannot_publish_and_stdout_prefix_is_bounded(tmp_path):
         observer.thread.join(2)
         observer.publish(guard)
     assert observer.latest is None and not (tmp_path/RELATIVE_PATH).exists()
+
+
+def test_make_observer_accepts_phits_openmp_win_and_rejects_serial_or_335(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    root = tmp_path.resolve()
+    staging = root / "staging"
+    staging.mkdir()
+    source = staging / "input.inp"
+    source.write_text(deck())
+    dose = staging / "dose.out"
+    monkeypatch.setattr("dicomxphits.phits_observation.os", SimpleNamespace(name="nt"))
+    for rel, expected in (
+        ("bin/phits_openmp_win.exe", True),
+        ("bin/phits335_win_openmp.exe", False),
+        ("bin/phits_win.exe", False),
+    ):
+        context = {
+            "workspace_root": str(root),
+            "run_id": "owned-run",
+            "current_segment": {"segment_id": "one", "manifest_ordinal": 1, "active_ordinal": 1},
+            "execution_binding": {
+                "manifest_sha256": "0" * 64,
+                "segments": [{"segment_id": "one", "inputs": [], "writes": [], "environment_sha256": "1" * 64}],
+                "tool": {
+                    "root": str(root / "phits"),
+                    "executable": str(root / "phits" / rel),
+                    "executable_sha256": "2" * 64,
+                },
+            },
+        }
+        observer = make_observer(root, staging, source, dose, context)
+        assert (observer is not None) is expected
+
+    monkeypatch.setattr("dicomxphits.phits_observation.os", SimpleNamespace(name="posix"))
+    posix_context = {
+        "workspace_root": str(root),
+        "run_id": "owned-run",
+        "current_segment": {"segment_id": "one", "manifest_ordinal": 1, "active_ordinal": 1},
+        "execution_binding": {
+            "manifest_sha256": "0" * 64,
+            "segments": [{"segment_id": "one", "inputs": [], "writes": [], "environment_sha256": "1" * 64}],
+            "tool": {
+                "root": str(root / "phits"),
+                "executable": str(root / "phits" / "bin/phits_openmp_win.exe"),
+                "executable_sha256": "2" * 64,
+            },
+        },
+    }
+    assert make_observer(root, staging, source, dose, posix_context) is None

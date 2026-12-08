@@ -26,7 +26,7 @@ def fixture(n=101, role='dose', variance=1):
         rows += [f'#   no. = {page:2d}   iz  = {page:2d}   part. = all',
                  f'#   z = ( {-15.15+(page-1)*step:.4E} - {-15.15+page*step:.4E} )',
                  f"'no. = {page:2d},  iz = {page:2d}'", 'msuc: {Authored performance fixture}',
-                 r'msdl: {\it calculated by \PHITS  3.35}', f'#  ny =   {n}   nx =   {n}',
+                 r'msdl: {\it calculated by \PHITS  3.37}', f'#  ny =   {n}   nx =   {n}',
                  '# ( ( data(x,y), x = 1, nx ), y = ny, 1, -1 )', '',
                  f'hc:  y = {15.15-step/2:.7g} to {-15.15+step/2:.7g} by {step:.7g} ; x = {-15.15+step/2:.7g} to {15.15-step/2:.7g} by {step:.7g} ;']
         tokens = [vals[(i + page) % 4] for i in range(n*n)]
@@ -55,7 +55,7 @@ def prepare(root, n):
     (root / "input.inp").write_text(
         "$OMP = 1\n[ Parameters ]\nmaxcas = 1000\nmaxbch = 10\n"
         + dose.decode("ascii").split("#newpage:")[0], encoding="ascii")
-    (root / "phits.out").write_text("Version = 3.350\n", encoding="ascii")
+    (root / "phits.out").write_text("Version = 3.370\n", encoding="ascii")
     (root / "batch.out").write_text(
         "10 <--- remaining batch number\n\n" + "-" * 79
         + "\n start calculation\n" + "-" * 79

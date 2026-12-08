@@ -54,6 +54,7 @@ def test_generated_variance_directive_keeps_live_sampling_and_reset(tmp_path, di
     first = observer.sample()
     assert first['batch']['value'] is None and first['error']['value'] is None
     record = {**observer.sample(), 'sequence': 1}
+    assert LIVE_PARSER == 'phits-3.37-windows-openmp-xyz-xy-variance-v2'
     assert record['parser'] == LIVE_PARSER
     assert record['batch']['value'] == {'remaining': 9, 'prepared_total': 10}
     assert record['error']['value'] == {'relative_error_percent': 10.0}

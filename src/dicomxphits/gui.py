@@ -1434,7 +1434,7 @@ def _current_sumtally_binding(
     if require_combined_error:
         from dicomxphits.structure_relative_error import (
             PAIR_SCHEMA_VERSION,
-            PAIR_SEMANTICS,
+            SUPPORTED_PAIR_SEMANTICS,
             reject_supplemental_receipt_with_direct_evidence,
         )
 
@@ -1458,7 +1458,7 @@ def _current_sumtally_binding(
         if (
             not isinstance(pair_evidence, Mapping)
             or pair_evidence.get("schema_version") != PAIR_SCHEMA_VERSION
-            or pair_evidence.get("semantics") != PAIR_SEMANTICS
+            or pair_evidence.get("semantics") not in SUPPORTED_PAIR_SEMANTICS
             or pair_evidence.get("validated") is not True
             or pair_evidence.get("dose_sha256") != output_sha256
             or pair_evidence.get("sum_input_sha256")
@@ -3463,7 +3463,7 @@ def _build_gui() -> int:
     mode_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 6))
     ttk.Radiobutton(
         mode_frame,
-        text="Standard PHITS 3.35-style layout",
+        text="Standard PHITS 3.37-style layout",
         variable=values["tool_profile_mode"],
         value=TOOL_PROFILE_STANDARD,
     ).grid(row=0, column=0, padx=(0, 18), sticky="w")

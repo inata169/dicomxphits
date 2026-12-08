@@ -268,7 +268,7 @@ def make_observer(root, staging, staged_input, dose_path, context):
     try:
         tool = context["execution_binding"]["tool"]
         require(os.name == "nt" and tool is not None)
-        require(Path(tool["executable"]) == Path(tool["root"]) / "bin/phits335_win_openmp.exe")
+        require(Path(tool["executable"]) == Path(tool["root"]) / "bin/phits_openmp_win.exe")
         # Never overwrite a path used as a bound input, output or preparation file.
         reserved = RELATIVE_PATH.as_posix()
         entries = context["execution_binding"]["segments"]

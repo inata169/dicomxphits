@@ -1,4 +1,4 @@
-﻿# Workflow Stages
+# Workflow Stages
 
 The v1.1.x workflow is staged. A later stage must not run
 until the previous stage gate has passed.
@@ -64,11 +64,11 @@ completion, the GUI applies the documented frozen handoff paths inside that
 workspace to the next preparation stage. The source RT Plan remains distinct
 from the frozen downstream snapshot.
 
-The GUI's standard profile checks only the approved PHITS 3.35-style Windows
+The GUI's standard profile checks only the approved PHITS 3.37-style Windows
 relative paths below an explicitly selected PHITS installation folder. It does
 not recursively search for external installations and does not run any tool
 during setup validation. The standard executable is
-`bin/phits335_win_openmp.exe`, and the Windows converter is
+`bin/phits_openmp_win.exe`, and the Windows converter is
 `utility/RTphits/bin/phits2dicom_win.exe`; adjacent Linux and macOS converter
 files are ignored. A missing role keeps only its dependent stages disabled and
 is reported explicitly; a nonstandard or future layout can be entered through
