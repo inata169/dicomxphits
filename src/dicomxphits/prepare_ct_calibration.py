@@ -26,7 +26,10 @@ from dicomxphits.public_spectrum import (
     public_spectrum_lines,
 )
 from dicomxphits.rectangular_geometry import build_intermediate_geometry
-from dicomxphits.rectangular_phits_renderer import render_rectangular_model_sections
+from dicomxphits.rectangular_phits_renderer import (
+    render_rectangular_model_sections,
+    validate_accelerator_container_containment,
+)
 
 
 SCHEMA_VERSION = "dicomxphits_public_ct_calibration_v1"
@@ -544,6 +547,7 @@ def _render_gui_chassis_input(
         raise CtCalibrationError(
             "local VSM source cannot apply the built-in public totfact_per_MU"
         )
+    validate_accelerator_container_containment(geometry)
 
     source, surfaces, shield_cells, materials, shield_ids = _public_model_fragments(
         geometry,

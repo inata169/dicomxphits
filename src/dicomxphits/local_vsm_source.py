@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 from dicomxphits.gantry_geometry import (
     GANTRY_GEOMETRY_CONTRACT_FIELD,
-    LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+    LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS,
 )
 
 
@@ -85,6 +85,53 @@ class ValidatedLocalVsmHandoff:
     cutoffs_mev: dict[str, float]
     dump_filename: str
     manifest_filename: str
+
+    @property
+    def input_generation_supported_max_field_cm(self) -> float | None:
+        scope = self.manifest.get("validation_scope")
+        if not isinstance(scope, Mapping):
+            return None
+        value = scope.get("input_generation_supported_max_field_cm")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    @property
+    def unverified_boundaries(self) -> tuple[str, ...]:
+        scope = self.manifest.get("validation_scope")
+        if not isinstance(scope, Mapping):
+            return ()
+        raw = scope.get("unverified_boundaries")
+        if not isinstance(raw, list):
+            return ()
+        return tuple(str(item) for item in raw if str(item))
+
+    @property
+    def supports_40cm_aperture(self) -> bool:
+        max_field = self.input_generation_supported_max_field_cm
+        if max_field is None or max_field < 40.0:
+            return False
+        beam = self.manifest.get("beam")
+        sampling = self.manifest.get("sampling")
+        phys = self.manifest.get("physics_and_geometry")
+        if not (isinstance(beam, Mapping) and isinstance(sampling, Mapping) and isinstance(phys, Mapping)):
+            return False
+        return (
+            beam.get("beam_mode") == "6MV_FF"
+            and sampling.get("weighting_mode") == "unit_weight"
+            and sampling.get("recycling_policy") == "no_recycling"
+            and phys.get("pre_rotated") is False
+            and all(
+                math.isclose(
+                    self.cutoffs_mev.get(key, -1.0),
+                    expected,
+                    rel_tol=0.0,
+                    abs_tol=1.0e-9,
+                )
+                for key, expected in VSM_EXPECTED_CUTOFFS_MEV.items()
+            )
+        )
 
     def external_source_binding(self) -> dict[str, Any]:
         return {
@@ -695,8 +742,8 @@ def workspace_dose_calibration_status(
         LOCAL_VSM_SOURCE_METADATA_FIELD
     )
     is_local_vsm = (
-        manifest_obj.get(GANTRY_GEOMETRY_CONTRACT_FIELD) == LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
-        or gen_summary.get(GANTRY_GEOMETRY_CONTRACT_FIELD) == LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        manifest_obj.get(GANTRY_GEOMETRY_CONTRACT_FIELD) in LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS
+        or gen_summary.get(GANTRY_GEOMETRY_CONTRACT_FIELD) in LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS
         or isinstance(local_meta, Mapping)
     )
     if is_local_vsm:

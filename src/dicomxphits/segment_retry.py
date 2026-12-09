@@ -166,7 +166,7 @@ def _selected_executable_evidence(root, paths):
 def _validated_external_vsm_binding(root, manifest, *, include_runtime: bool):
     from dicomxphits.gantry_geometry import (
         GANTRY_GEOMETRY_CONTRACT_FIELD,
-        LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+        LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS,
     )
     from dicomxphits.local_vsm_source import (
         LOCAL_VSM_SOURCE_METADATA_FIELD,
@@ -178,14 +178,15 @@ def _validated_external_vsm_binding(root, manifest, *, include_runtime: bool):
     )
 
     local_meta = manifest.get(LOCAL_VSM_SOURCE_METADATA_FIELD)
+    contract = manifest.get(GANTRY_GEOMETRY_CONTRACT_FIELD)
     is_local_vsm = (
-        manifest.get(GANTRY_GEOMETRY_CONTRACT_FIELD) == LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        contract in LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS
         or local_meta is not None
     )
     if not is_local_vsm:
         return None
     if (
-        manifest.get(GANTRY_GEOMETRY_CONTRACT_FIELD) != LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        contract not in LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS
         or not isinstance(local_meta, dict)
         or local_meta.get("schema_version") != VSM_HANDOFF_SCHEMA_VERSION
     ):
