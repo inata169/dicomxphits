@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from dicomxphits.calculation_config import NormalizedCalculationConfig
+from dicomxphits.gantry_geometry import render_vsm_source_transform_tr4
+from dicomxphits.local_vsm_source import (
+    ValidatedLocalVsmHandoff,
+    validate_vsm_history_budget,
+    validate_vsm_upstream_clearance,
+)
 from dicomxphits.machine_config import public_default_machine_config
 from dicomxphits.public_spectrum import (
     PUBLIC_SPECTRUM_NAME,
@@ -307,13 +313,36 @@ def _parameter_lines(
     irskip: int | None,
     sumtally_mode: bool,
     maxcas_per_batch: int = MAXCAS_PER_BATCH,
+    vsm_source: ValidatedLocalVsmHandoff | None = None,
+    vsm_rseed: int | None = None,
 ) -> list[str]:
     transport = geometry["transport"]
+    if vsm_source is not None:
+        if (
+            isinstance(vsm_rseed, bool)
+            or not isinstance(vsm_rseed, int)
+            or not (1 <= vsm_rseed <= 2**31 - 1)
+            or vsm_rseed == vsm_source.dump_seed
+        ):
+            raise CtCalibrationError(
+                "local VSM requires a positive 31-bit rseed distinct from sampling.dump_seed"
+            )
+        photon_cutoff = float(vsm_source.cutoffs_mev["emin(2)"])
+        electron_cutoff = float(vsm_source.cutoffs_mev["emin(12)"])
+        positron_cutoff = float(vsm_source.cutoffs_mev["emin(13)"])
+        photon_pair_cutoff = float(vsm_source.cutoffs_mev["emin(14)"])
+    else:
+        photon_cutoff = float(transport["photon_cutoff_mev"])
+        electron_cutoff = float(transport["electron_cutoff_mev"])
+        positron_cutoff = float(transport["positron_cutoff_mev"])
+        photon_pair_cutoff = float(transport["photon_cutoff_mev"])
     lines = [
         f" icntl = {13 if sumtally_mode else 0}",
         f" maxcas = {1 if sumtally_mode else maxcas_per_batch}",
         f" maxbch = {1 if sumtally_mode else batches}",
     ]
+    if vsm_source is not None and not sumtally_mode:
+        lines.append(f" rseed = {vsm_rseed}")
     if irskip is not None:
         lines.append(f" irskip = {irskip}")
     lines.extend(
@@ -327,10 +356,10 @@ def _parameter_lines(
     lines.extend(
         [
             " infl:{CTusrparam.dat}",
-            f" emin(2) = {transport['photon_cutoff_mev']:g}",
-            f" emin(12) = {transport['electron_cutoff_mev']:g}",
-            f" emin(13) = {transport['positron_cutoff_mev']:g}",
-            f" emin(14) = {transport['photon_cutoff_mev']:g}",
+            f" emin(2) = {photon_cutoff:g}",
+            f" emin(12) = {electron_cutoff:g}",
+            f" emin(13) = {positron_cutoff:g}",
+            f" emin(14) = {photon_pair_cutoff:g}",
             " igamma = 2",
             " ipnint = 0",
             " negs = 1",
@@ -475,6 +504,18 @@ def _runtime_accelerator_transforms(
     ]
 
 
+def _vsm_source_lines(vsm_source: ValidatedLocalVsmHandoff) -> list[str]:
+    portable_dump = str(vsm_source.dump_path).replace("\\", "/")
+    return [
+        f" totfact = {vsm_source.phits_totfact:.12g} $ relative source-yield normalization only; NOT Gy/MU",
+        " s-type = 17",
+        f" file = {portable_dump}",
+        " dump = 9",
+        "  1 2 3 4 5 6 7 8 9",
+        " trcl = 4",
+    ]
+
+
 def _render_gui_chassis_input(
     geometry: Mapping[str, Any],
     *,
@@ -490,6 +531,8 @@ def _render_gui_chassis_input(
     runtime_angles: bool = False,
     epsout: float = 1,
     calculation_config: NormalizedCalculationConfig | None = None,
+    vsm_source: ValidatedLocalVsmHandoff | None = None,
+    vsm_rseed: int | None = None,
 ) -> str:
     if batches <= 0:
         raise CtCalibrationError("replica batches must be positive")
@@ -497,6 +540,10 @@ def _render_gui_chassis_input(
         raise CtCalibrationError("OMP thread count must be positive")
     if sumtally_target not in {None, "3d", "pdd"}:
         raise CtCalibrationError("Sumtally target must be 3d or pdd")
+    if vsm_source is not None and totfact_per_mu is not None:
+        raise CtCalibrationError(
+            "local VSM source cannot apply the built-in public totfact_per_MU"
+        )
 
     source, surfaces, shield_cells, materials, shield_ids = _public_model_fragments(
         geometry,
@@ -512,6 +559,19 @@ def _render_gui_chassis_input(
         float(geometry["mlc_geometry"]["downstream_z_cm"]),
         float(geometry["y_diaphragm"]["downstream_z_cm"]),
     )
+    if vsm_source is not None:
+        validate_vsm_upstream_clearance(
+            emission_plane_z_cm=vsm_source.emission_plane_z_cm,
+            sad_cm=vsm_source.sad_cm,
+            accelerator_upstream_z_cm=z_min,
+        )
+        validate_vsm_history_budget(
+            maxcas=maxcas_per_batch,
+            maxbch=batches,
+            dump_histories=vsm_source.histories,
+        )
+        source = _vsm_source_lines(vsm_source)
+
     sumtally_mode = sumtally_target is not None
     tally_lines = _dose_tally_lines(
         output_3d=(
@@ -529,23 +589,43 @@ def _render_gui_chassis_input(
         epsout=epsout,
         calculation_config=calculation_config,
     )
+    angles = geometry["angles_deg"]
+    vsm_transforms = (
+        render_vsm_source_transform_tr4(
+            gantry_deg=float(angles["gantry"]),
+            couch_deg=float(angles["couch"]),
+            sad_cm=vsm_source.sad_cm,
+        )
+        if vsm_source is not None
+        else []
+    )
+    if vsm_source is not None:
+        header_comment = (
+            f"$ Opt-in local 6 MV FF VSM source ({vsm_source.model_variant}, "
+            f"{vsm_source.manifest_filename}); relative yield only, NOT Gy/MU"
+        )
+        source_trace = f"$ renderer-trace: source_model = local_vsm_6mv_ff_{vsm_source.model_variant}"
+    else:
+        header_comment = (
+            "$ Approved public-model absolute-dose factor is applied in [Source]"
+            if totfact_per_mu is not None
+            else "$ Dose remains relative Gy/source; absolute-dose factor is intentionally absent pending approval"
+        )
+        source_trace = f"$ renderer-trace: photon_spectrum = {PUBLIC_SPECTRUM_NAME}"
+
     lines = [
         f"$OMP = {omp_threads}",
         "$ Public CT-derived voxel phantom calibration input",
         "$ CT/Air/universe chassis follows the GUI-validated CT2PHITS structure",
         "$ Accelerator source, rectangular MLC, Y-Diaphragms, and alloy use the approved public model",
-        (
-            "$ Approved public-model absolute-dose factor is applied in [Source]"
-            if totfact_per_mu is not None
-            else "$ Dose remains relative Gy/source; absolute-dose factor is intentionally absent pending approval"
-        ),
+        header_comment,
         "",
         "[ Title ]",
         f"Public model {geometry['segment_id']}: CT-derived voxel phantom calibration",
         "$ renderer-trace: geometry_mode = rectangular_3dcrt",
         "$ renderer-trace: phantom = CT-derived voxel phantom",
         "$ renderer-trace: ct_chassis = gui_validated_ct2phits_air_universe",
-        f"$ renderer-trace: photon_spectrum = {PUBLIC_SPECTRUM_NAME}",
+        source_trace,
         "",
         "[ Parameters ]",
         *_parameter_lines(
@@ -554,6 +634,8 @@ def _render_gui_chassis_input(
             irskip=irskip,
             sumtally_mode=sumtally_mode,
             maxcas_per_batch=maxcas_per_batch,
+            vsm_source=vsm_source,
+            vsm_rseed=vsm_rseed,
         ),
         "",
         "[ S o u r c e ]",
@@ -597,6 +679,7 @@ def _render_gui_chassis_input(
             if runtime_angles
             else _identity_accelerator_transforms()
         ),
+        *vsm_transforms,
         " infl:{CTtrans.inp}",
         "",
         *tally_lines,
@@ -604,7 +687,7 @@ def _render_gui_chassis_input(
         "[ E N D ]",
     ]
     rendered = "\n".join(lines) + "\n"
-    if totfact_per_mu is None and "totfact" in rendered.lower():
+    if vsm_source is None and totfact_per_mu is None and "totfact" in rendered.lower():
         raise CtCalibrationError("calibration input must not contain a totfact")
     return rendered
 
@@ -743,6 +826,8 @@ def render_ct_runtime_input(
     omp_threads: int = DEFAULT_OMP_THREADS,
     epsout: float = 1,
     calculation_config: NormalizedCalculationConfig | None = None,
+    vsm_source: ValidatedLocalVsmHandoff | None = None,
+    vsm_rseed: int | None = None,
 ) -> str:
     if maxcas_per_batch <= 0 or batches <= 0:
         raise CtCalibrationError("runtime maxcas and maxbch must be positive")
@@ -759,6 +844,8 @@ def render_ct_runtime_input(
         runtime_angles=True,
         epsout=epsout,
         calculation_config=calculation_config,
+        vsm_source=vsm_source,
+        vsm_rseed=vsm_rseed,
     )
 
 

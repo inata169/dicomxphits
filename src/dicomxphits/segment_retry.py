@@ -47,7 +47,8 @@ def refuse_research_receipt(root):
 
 
 def capture_failed_staging(root, staging, *, segment_id, run_id,
-                           input_binding, declared_outputs, expected_output, guard):
+                           input_binding, declared_outputs, expected_output, guard,
+                           external_source_binding=None):
     """Bind the known failed invocation's retained tree without discovering one."""
     root, staging = Path(root).resolve(), Path(staging)
     if staging.parent != root / "analysis" or not staging.name.startswith(".phits-segment-run-"):
@@ -107,7 +108,9 @@ def capture_failed_staging(root, staging, *, segment_id, run_id,
             "segment_id": segment_id,
             "staging_directory": staging.relative_to(root).as_posix(),
             "inputs": inputs, "outputs": outputs, "files": files,
-            "missing_required_outputs": missing}
+            "missing_required_outputs": missing,
+            **({"external_source_binding": deepcopy(dict(external_source_binding))}
+               if external_source_binding is not None else {})}
 
 
 def _api():
@@ -160,6 +163,83 @@ def _selected_executable_evidence(root, paths):
         "scope": "selected_executable"}
 
 
+def _validated_external_vsm_binding(root, manifest, *, include_runtime: bool):
+    from dicomxphits.gantry_geometry import (
+        GANTRY_GEOMETRY_CONTRACT_FIELD,
+        LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+    )
+    from dicomxphits.local_vsm_source import (
+        LOCAL_VSM_SOURCE_METADATA_FIELD,
+        VSM_HANDOFF_SCHEMA_VERSION,
+        VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH,
+        load_strict_json_object,
+        validate_local_vsm_handoff,
+        validate_vsm_manifest_dict,
+    )
+
+    local_meta = manifest.get(LOCAL_VSM_SOURCE_METADATA_FIELD)
+    is_local_vsm = (
+        manifest.get(GANTRY_GEOMETRY_CONTRACT_FIELD) == LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        or local_meta is not None
+    )
+    if not is_local_vsm:
+        return None
+    if (
+        manifest.get(GANTRY_GEOMETRY_CONTRACT_FIELD) != LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        or not isinstance(local_meta, dict)
+        or local_meta.get("schema_version") != VSM_HANDOFF_SCHEMA_VERSION
+    ):
+        raise ValueError("Invalid local VSM workspace metadata in segment manifest")
+    snapshot_path = _local_path(root, VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH.as_posix())
+    if not snapshot_path.is_file():
+        raise ValueError("Local VSM manifest snapshot is missing from workspace analysis")
+    expected_manifest_sha = str(local_meta.get("manifest_sha256") or "")
+    snapshot_manifest = validate_vsm_manifest_dict(
+        load_strict_json_object(snapshot_path.read_bytes(), label="VSM manifest snapshot"),
+        expected_manifest_sha256=expected_manifest_sha,
+    )
+    if not include_runtime:
+        return {
+            "schema_version": VSM_HANDOFF_SCHEMA_VERSION,
+            "manifest_path": str(local_meta.get("manifest_path") or ""),
+            "manifest_sha256": expected_manifest_sha,
+            "dump_path": str(local_meta.get("dump_path") or ""),
+            "dump_sha256": str(snapshot_manifest["dump"]["sha256"]),
+            "dump_size_bytes": int(snapshot_manifest["dump"]["size_bytes"]),
+        }
+    handoff = validate_local_vsm_handoff(
+        Path(str(local_meta.get("source_dir") or "")),
+        manifest_name=str(local_meta.get("manifest_filename") or ""),
+        expected_manifest_sha256=expected_manifest_sha,
+        expected_dump_sha256=str(local_meta.get("dump_sha256") or ""),
+        expected_dump_size_bytes=local_meta.get("dump_size_bytes"),
+        verify_dump=True,
+    )
+    return handoff.external_source_binding()
+
+
+def _input_has_allowed_local_vsm_source(text: str, external_source_binding: dict | None) -> bool:
+    if external_source_binding is None:
+        return False
+    source_match = re.search(
+        r"(?ims)^\s*\[\s*s\s*o\s*u\s*r\s*c\s*e\s*\]\s*\n(.*?)(?=^\s*\[|\Z)",
+        text,
+    )
+    if source_match is None:
+        return False
+    body = source_match.group(1)
+    expected_dump = str(external_source_binding["dump_path"]).replace("\\", "/")
+    s_type_matches = re.findall(r"(?im)^\s*s-type\s*=\s*(\S+)", body)
+    dump_matches = re.findall(r"(?im)^\s*dump\s*=\s*(\S+)", body)
+    file_matches = re.findall(r"(?im)^\s*file\s*=\s*([^\s#$]+)", body)
+    return (
+        s_type_matches == ["17"]
+        and dump_matches == ["9"]
+        and len(file_matches) == 1
+        and file_matches[0].replace("\\", "/") == expected_dump
+    )
+
+
 def capture_binding(root, manifest, paths, *, include_runtime=True):
     """Capture actual staged dependencies; unavailable tool evidence forbids retry.
 
@@ -172,6 +252,9 @@ performed. Workspace contents are bound separately.
     current_manifest, _ = api.load_manifest(root)
     if manifest_sha256(current_manifest) != manifest_sha256(manifest):
         raise ValueError("Execution manifest changed during execution")
+    external_source_binding = _validated_external_vsm_binding(
+        root, manifest, include_runtime=include_runtime
+    )
     unavailable = []
     segments = []
     input_files = set()
@@ -214,9 +297,13 @@ performed. Workspace contents are bound separately.
                         and declared.is_absolute() and configured.resolve() == declared.resolve())):
                         continue
                 # Prepared inputs use recursive infl includes and built-in source
-                # spectra. External file sources are not part of this contract.
-                if re.search(r"(?im)^\s*(?:file\s*\((?!6\s*\))\d+\)|s-type\s*=\s*(?:17|18))", text):
+                # spectra. External file sources are allowed only for validated
+                # vsm_source_handoff_v1 s-type = 17 bindings.
+                if re.search(r"(?im)^\s*(?:file\s*\((?!6\s*\))\d+\)|s-type\s*=\s*18\b)", text):
                     unavailable.append("Unsupported external input dependency form")
+                elif re.search(r"(?im)^\s*s-type\s*=\s*17\b", text):
+                    if not _input_has_allowed_local_vsm_source(text, external_source_binding):
+                        unavailable.append("Unsupported external input dependency form")
             segments.append({"segment_id": identifier,
                 "inputs": _evidence(root, inputs),
                 # Preserve lexical targets here; guarded publication preflight
@@ -261,7 +348,9 @@ performed. Workspace contents are bound separately.
     return {"schema_version": BINDING_SCHEMA, "workspace_root": str(root),
         "manifest_sha256": manifest_sha256(manifest), "segment_ids": ids,
         "segments": segments, "preparation": prep, "tool": tool,
-        "retry_unavailable": sorted(set(unavailable))}
+        "retry_unavailable": sorted(set(unavailable)),
+        **({"external_source_binding": external_source_binding}
+           if external_source_binding is not None else {})}
 
 
 def check_binding_shape(binding):
@@ -325,6 +414,30 @@ def check_binding_shape(binding):
             files(tool["files"])
         elif tool["scope"] != "selected_executable":
             raise ValueError("Unsupported execution tool binding scope")
+    ext = binding.get("external_source_binding")
+    if ext is not None:
+        if (
+            not isinstance(ext, dict)
+            or set(ext) != {
+                "schema_version",
+                "manifest_path",
+                "manifest_sha256",
+                "dump_path",
+                "dump_sha256",
+                "dump_size_bytes",
+            }
+            or ext.get("schema_version") != "vsm_source_handoff_v1"
+            or not isinstance(ext.get("manifest_path"), str)
+            or not ext["manifest_path"]
+            or not isinstance(ext.get("dump_path"), str)
+            or not ext["dump_path"]
+            or re.fullmatch(r"[0-9a-f]{64}", str(ext.get("manifest_sha256"))) is None
+            or re.fullmatch(r"[0-9a-f]{64}", str(ext.get("dump_sha256"))) is None
+            or isinstance(ext.get("dump_size_bytes"), bool)
+            or not isinstance(ext.get("dump_size_bytes"), int)
+            or ext["dump_size_bytes"] <= 0
+        ):
+            raise ValueError("Malformed external_source_binding in execution binding")
 
 
 def comparable_binding(binding):

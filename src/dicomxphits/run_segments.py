@@ -464,8 +464,13 @@ def phits_staging_contract(
             raise FileNotFoundError(f"PHITS input dependency not found: {source}")
         seen_inputs.add(source_resolved)
         inputs.append(source)
+        current_section: str | None = None
         with checked_text_lines(source, errors="replace") as stream:
             for line in stream:
+                section_match = re.match(r"^\s*\[([^\]]+)\]", line)
+                if section_match is not None:
+                    current_section = re.sub(r"\s+", "", section_match.group(1)).lower()
+                    continue
                 include_match = PHITS_INCLUDE_PATTERN.match(line)
                 if include_match is not None:
                     value = os.path.expandvars(os.path.expanduser(include_match.group(1)))
@@ -475,6 +480,8 @@ def phits_staging_contract(
                         label="PHITS input dependency",
                     )
                     pending.append(dependency)
+                if current_section == "source":
+                    continue
                 output_match = PHITS_OUTPUT_PATTERN.match(line)
                 if output_match is not None:
                     output = resolve_workspace_file(
@@ -553,6 +560,51 @@ def stage_phits_segment_run(
     return execution_root, staged_input, outputs
 
 
+def _resolve_external_source_binding(
+    workspace_root: Path,
+    external_source_binding: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if external_source_binding is not None:
+        return external_source_binding
+    manifest_path = workspace_root / "segments" / "segment_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = load_json_object(manifest_path)
+    from dicomxphits.local_vsm_source import (
+        LOCAL_VSM_SOURCE_METADATA_FIELD,
+        VSM_HANDOFF_SCHEMA_VERSION,
+    )
+    local_meta = manifest.get(LOCAL_VSM_SOURCE_METADATA_FIELD)
+    if not isinstance(local_meta, Mapping):
+        return None
+    return {
+        "schema_version": local_meta.get("schema_version") or VSM_HANDOFF_SCHEMA_VERSION,
+        "manifest_path": str(local_meta.get("manifest_path") or ""),
+        "manifest_sha256": str(local_meta.get("manifest_sha256") or ""),
+        "dump_path": str(local_meta.get("dump_path") or ""),
+        "dump_sha256": str(local_meta.get("dump_sha256") or ""),
+        "dump_size_bytes": local_meta.get("dump_size_bytes"),
+    }
+
+
+def _revalidate_external_source_before_launch(
+    external_source_binding: Mapping[str, Any] | None,
+) -> None:
+    if external_source_binding is None:
+        return
+    from dicomxphits.local_vsm_source import validate_local_vsm_handoff
+
+    manifest_path = Path(str(external_source_binding.get("manifest_path") or ""))
+    validate_local_vsm_handoff(
+        manifest_path.parent,
+        manifest_name=manifest_path.name,
+        expected_manifest_sha256=str(external_source_binding.get("manifest_sha256") or ""),
+        expected_dump_sha256=str(external_source_binding.get("dump_sha256") or ""),
+        expected_dump_size_bytes=external_source_binding.get("dump_size_bytes"),
+        verify_dump=True,
+    )
+
+
 def run_one_segment(
     *,
     workspace_root: Path,
@@ -560,12 +612,16 @@ def run_one_segment(
     phits_executable_path: str,
     runner=subprocess.run,
     input_binding: list[dict[str, str]] | None = None,
+    external_source_binding: Mapping[str, Any] | None = None,
     observation_context=None,
     on_child_finished: Callable[[], None] | None = None,
     producer_run_id: str | None = None,
 ) -> dict[str, Any]:
     from dicomxphits.segment_preflight import checkpoint
 
+    resolved_external_binding = _resolve_external_source_binding(
+        workspace_root, external_source_binding
+    )
     phits_input = resolve_workspace_file(
         workspace_root,
         str(segment.get("phits_input_path") or ""),
@@ -585,6 +641,7 @@ def run_one_segment(
         if not phits_input.is_file():
             raise FileNotFoundError(f"PHITS input file not found: {phits_input}")
         environment = phits_environment(phits_input)
+        _revalidate_external_source_before_launch(resolved_external_binding)
         guard.mkdir(output_dir)
         guard.prepare(expected_output)
         remove_stale_expected_output(expected_output, guard=guard)
@@ -603,6 +660,7 @@ def run_one_segment(
                 for evidence in input_binding:
                     if file_sha256(execution_root / evidence["path"]) != evidence["sha256"]:
                         raise ValueError("Staged input changed after execution preflight")
+            _revalidate_external_source_before_launch(resolved_external_binding)
             error_outputs = [
                 phits_error_output_path(output) for output in declared_outputs
             ]
@@ -711,6 +769,7 @@ def run_one_segment(
                     run_id=producer_run_id, input_binding=input_binding,
                     declared_outputs=declared_outputs, expected_output=expected_output,
                     guard=guard,
+                    external_source_binding=resolved_external_binding,
                 )
                 from dicomxphits.phits_terminal_evidence import capture_terminal_evidence
                 try:
@@ -1117,6 +1176,7 @@ def _run_segments_locked(
                 phits_executable_path=paths.phits_executable_path,
                 runner=controlled_runner if stop_control is not None or observe_native else runner,
                 input_binding=contracts[prior["segment_id"]]["inputs"],
+                external_source_binding=execution_binding.get("external_source_binding"),
                 producer_run_id=run_id,
                 observation_context=live_summary if observe_native else None,
                 on_child_finished=(

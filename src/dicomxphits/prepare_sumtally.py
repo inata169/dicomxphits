@@ -43,6 +43,10 @@ from dicomxphits.sumtally_inputs import (
 from dicomxphits.gantry_geometry import (
     require_reusable_gantry_geometry_contract,
 )
+from dicomxphits.local_vsm_source import (
+    DOSE_CALIBRATION_PROVENANCE_FIELD,
+    workspace_dose_calibration_status,
+)
 
 
 DEFAULT_SUMTALLY_OUTPUT_NAME = "deposit-target-3D_sum_all_active_segments_totalfield.out"
@@ -57,6 +61,24 @@ RT_DOSE_CONVERSION_HINT = {
     "is_beam_mu_output": False,
     "phits2dicom_factor": 1.0,
 }
+RELATIVE_RT_DOSE_CONVERSION_HINT = {
+    "input_dose_state": ACTIVE_TREATMENT_INPUT_DOSE_STATE,
+    "input_dose_unit": "RELATIVE",
+    "absolute_dose_calibrated": False,
+    "sumtally_normalization": SUMTALLY_NORMALIZATION,
+    "is_beam_mu_output": False,
+    "phits2dicom_factor": 1.0,
+}
+
+
+def expected_sumtally_rtdose_hint(
+    workspace_root: Path,
+    manifest: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    calibration = workspace_dose_calibration_status(workspace_root, manifest)
+    if calibration.get("absolute_dose_calibrated") is True:
+        return dict(RT_DOSE_CONVERSION_HINT), calibration
+    return dict(RELATIVE_RT_DOSE_CONVERSION_HINT), calibration
 WINDOWS_INVALID_FILENAME_CHARACTERS = frozenset('<>:"/\\|?*')
 WINDOWS_RESERVED_FILENAME_STEMS = frozenset(
     {
@@ -487,11 +509,15 @@ def _generate_sumtally_locked(
 ) -> dict[str, Any]:
     workspace_root = workspace_root.resolve()
     generation_summary_path = workspace_root / "analysis" / "sumtally_generation_summary.json"
+    expected_hint: dict[str, Any] | None = None
     try:
         output_name = validate_sumtally_output_name(output_name)
         require_generation_paths(paths)
 
         manifest, manifest_path = load_manifest(workspace_root)
+        expected_hint, dose_calibration = expected_sumtally_rtdose_hint(
+            workspace_root, manifest
+        )
         bound_manifest_sha256 = manifest_sha256(manifest)
         strict_gate = validate_manifest_for_sumtally(manifest)
         segment_execution_summary = load_json_object(
@@ -611,7 +637,8 @@ def _generate_sumtally_locked(
             "sumtally_mode": SUMTALLY_MODE,
             "weight_field": WEIGHT_FIELD,
             "sumtally_normalization": SUMTALLY_NORMALIZATION,
-            "rt_dose_conversion_hint": dict(RT_DOSE_CONVERSION_HINT),
+            "rt_dose_conversion_hint": expected_hint,
+            DOSE_CALIBRATION_PROVENANCE_FIELD: dose_calibration,
             "sumtally_normalization_evidence": normalization_evidence,
             "strict_gate": strict_gate,
             "manifest_path": str(manifest_path),
@@ -659,7 +686,11 @@ def _generate_sumtally_locked(
                 "sumtally_mode": SUMTALLY_MODE,
                 "weight_field": WEIGHT_FIELD,
                 "sumtally_normalization": SUMTALLY_NORMALIZATION,
-                "rt_dose_conversion_hint": dict(RT_DOSE_CONVERSION_HINT),
+                "rt_dose_conversion_hint": (
+                    expected_hint
+                    if expected_hint is not None
+                    else dict(RT_DOSE_CONVERSION_HINT)
+                ),
             },
         )
         raise
@@ -1009,7 +1040,10 @@ def validate_sumtally_run_inputs(
         raise ValueError(
             "Sumtally normalization contract is stale; rerun Sumtally Generate"
         )
-    if generation_summary.get("rt_dose_conversion_hint") != RT_DOSE_CONVERSION_HINT:
+    expected_hint, _dose_calibration = expected_sumtally_rtdose_hint(
+        workspace_root, manifest
+    )
+    if generation_summary.get("rt_dose_conversion_hint") != expected_hint:
         raise ValueError(
             "Sumtally RTDOSE conversion hint is stale; rerun Sumtally Generate"
         )

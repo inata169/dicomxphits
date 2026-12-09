@@ -17,6 +17,7 @@ from dicomxphits.gantry_geometry import (
     GantryGeometryContractError,
     require_reusable_gantry_geometry_contract,
 )
+from dicomxphits.local_vsm_source import workspace_dose_calibration_status
 from dicomxphits.phits_geometry_diagnostics import (
     PhitsGeometryDiagnosticsError,
     require_clean_phits_geometry_diagnostics,
@@ -1095,9 +1096,11 @@ def inspect_existing_workspace(workspace_root: Path) -> WorkspaceRecoveryInspect
             False,
         )
 
+    calibration_status = workspace_dose_calibration_status(root, manifest)
+    uncalibrated = calibration_status.get("absolute_dose_calibrated") is not True
     current_sumtally = _current_sumtally_binding(root)
     prepared_plan_evidence = None
-    if current_sumtally is not None:
+    if current_sumtally is not None and not uncalibrated:
         prepared_plan_evidence = _validated_prepared_plan_evidence(
             root,
             current_sumtally,
@@ -1128,6 +1131,16 @@ def inspect_existing_workspace(workspace_root: Path) -> WorkspaceRecoveryInspect
             True,
         )
     if current_sumtally is not None:
+        if uncalibrated:
+            return WorkspaceRecoveryInspection(
+                root,
+                RECOVERY_READY,
+                "Sumtally completed (RELATIVE / uncalibrated)",
+                None,
+                (),
+                f"PHITS and Sumtally RELATIVE results are verified. {calibration_status['reason']}",
+                True,
+            )
         return WorkspaceRecoveryInspection(
             root,
             RECOVERY_READY,
@@ -1142,10 +1155,13 @@ def inspect_existing_workspace(workspace_root: Path) -> WorkspaceRecoveryInspect
         RECOVERY_READY,
         "PHITS failed — research accepted" if research_exception else "PHITS completed",
         "generate_sumtally",
-        FULL_DOWNSTREAM_SEQUENCE,
-        ("Research-only tallies accepted by receipt; PHITS remains failed. Continue downstream without rerunning PHITS."
-         if research_exception else
-         "PHITS results are verified. Incomplete Sumtally and RTDOSE evidence can be rebuilt without rerunning PHITS."),
+        ("generate_sumtally", "run_sumtally") if uncalibrated else FULL_DOWNSTREAM_SEQUENCE,
+        ("PHITS results are verified. Sumtally RELATIVE aggregation can run without external .dmp files; "
+         "DoseUnits = GY RTDOSE remains blocked until calibrated."
+         if uncalibrated else
+         ("Research-only tallies accepted by receipt; PHITS remains failed. Continue downstream without rerunning PHITS."
+          if research_exception else
+          "PHITS results are verified. Incomplete Sumtally and RTDOSE evidence can be rebuilt without rerunning PHITS.")),
         True,
     )
 

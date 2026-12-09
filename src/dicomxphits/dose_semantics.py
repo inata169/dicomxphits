@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import io
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import pydicom
 
@@ -92,6 +92,20 @@ def require_absolute_units(
     if str(output_dicom_dose_unit).strip().upper() != "GY":
         raise ValueError(
             "Public calibrated RTDOSE output_dicom_dose_unit must be GY"
+        )
+
+
+def require_calibrated_absolute_dose_provenance(
+    calibration_status: Mapping[str, Any],
+) -> None:
+    """Fail closed when absolute-dose (GY) RTDOSE is requested for an uncalibrated workspace."""
+    if calibration_status.get("absolute_dose_calibrated") is not True:
+        reason = str(
+            calibration_status.get("reason")
+            or "Workspace is not calibrated for DoseUnits = GY RTDOSE."
+        )
+        raise ValueError(
+            f"Absolute-dose (GY) RTDOSE conversion blocked: {reason}"
         )
 
 

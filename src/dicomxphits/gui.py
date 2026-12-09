@@ -25,6 +25,10 @@ from dicomxphits.gui_tool_profile import (
     resolve_tool_profile,
     standard_profile_matches_values,
 )
+from dicomxphits.local_vsm_source import (
+    LOCAL_VSM_SOURCE_METADATA_FIELD,
+    workspace_dose_calibration_status,
+)
 from dicomxphits.prepare_3dcrt_workspace import (
     DEFAULT_SEGMENT_MAXBCH,
     DEFAULT_SEGMENT_MAXCAS,
@@ -1206,6 +1210,39 @@ def format_segment_progress(
         f"Running — validated {completed}/{total} active segments; {current_text}; "
         f"elapsed {elapsed_text}; {estimate_text}."
     )
+
+
+def format_workspace_source_model_status(workspace_root: Path) -> str:
+    """Return a read-only source-model and calibration label for an existing workspace."""
+    manifest_path = workspace_root / "segments" / "segment_manifest.json"
+    manifest: dict = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            manifest = {}
+    calibration = workspace_dose_calibration_status(workspace_root, manifest)
+    local_meta = manifest.get(LOCAL_VSM_SOURCE_METADATA_FIELD)
+    if calibration.get("source_model_kind") == "local_vsm_6mv_ff" or isinstance(
+        local_meta, Mapping
+    ):
+        variant = str(
+            (local_meta.get("model_variant") if isinstance(local_meta, Mapping) else None)
+            or calibration.get("model_variant")
+            or "unknown"
+        )
+        return (
+            f"Source model: Local 6 MV FF VSM ({variant}, vsm_source_handoff_v1) "
+            "— uncalibrated RELATIVE only; DoseUnits = GY RTDOSE blocked"
+        )
+    if calibration.get("absolute_dose_calibrated") is not True:
+        return (
+            "Source model: Built-in public 6 MV "
+            "(uncalibrated RELATIVE only; DoseUnits = GY RTDOSE blocked)"
+        )
+    return "Source model: Built-in public 6 MV (v5, calibrated)"
 
 
 def format_existing_segment_progress(
@@ -3179,10 +3216,16 @@ def _build_gui() -> int:
             str(inspection.final_output) if inspection.final_output else ""
         )
         handoff_ready = apply_existing_handoff(inspection.workspace_root)
+        source_model_label = format_workspace_source_model_status(
+            inspection.workspace_root
+        )
+        calibration_status = workspace_dose_calibration_status(
+            inspection.workspace_root
+        )
         if inspection.state == RECOVERY_COMPLETE:
             recovery_status.set(
                 "Verified through: DICOM RT Dose completed. The standard DICOM "
-                "patient-coordinate output is available below."
+                f"patient-coordinate output is available below. {source_model_label}"
             )
             nav_status["workspace"].set("Existing case")
             nav_status["phits"].set("Verified — locked")
@@ -3201,7 +3244,8 @@ def _build_gui() -> int:
             )
             recovery_status.set(
                 f"Verified through: {inspection.highest_verified_stage}. "
-                f"Next: {next_label}. {inspection.message}{handoff_note}"
+                f"Next: {next_label}. {inspection.message}{handoff_note} "
+                f"{source_model_label}"
             )
             nav_status["workspace"].set("Existing case")
             nav_status["phits"].set("Verified — locked")
@@ -3210,18 +3254,22 @@ def _build_gui() -> int:
                 if inspection.next_stage in {"generate_sumtally", "run_sumtally"}
                 else "Completed"
             )
-            nav_status["rtdose"].set("Recovery ready")
+            nav_status["rtdose"].set(
+                "Recovery ready"
+                if calibration_status.get("absolute_dose_calibrated") is True
+                else "Blocked (RELATIVE)"
+            )
         else:
             recovery_status.set(
                 f"Verified through: {inspection.highest_verified_stage}. "
-                f"Recovery is blocked. {inspection.message}"
+                f"Recovery is blocked. {inspection.message} {source_model_label}"
             )
             nav_status["workspace"].set("Invalid existing case")
             nav_status["phits"].set("Not reusable")
             nav_status["sumtally"].set("Blocked")
             nav_status["rtdose"].set("Blocked")
         append(
-            f"Existing workspace inspection: {inspection.message}",
+            f"Existing workspace inspection: {inspection.message} ({source_model_label})",
             "success" if inspection.state != "invalid" else "error",
         )
         if os.path.lexists(inspection.workspace_root / GEOMETRY_RECEIPT_PATH):

@@ -21,7 +21,9 @@ from dicomxphits.dose_semantics import (
     mark_rtdose_absolute,
     public_absolute_dose_semantics,
     require_absolute_units,
+    require_calibrated_absolute_dose_provenance,
 )
+from dicomxphits.local_vsm_source import workspace_dose_calibration_status
 from dicomxphits.fix_coordinates import (
     AXIS_MAPPING as COORDINATE_CORRECTION_AXIS_MAPPING,
     SCHEMA_VERSION as COORDINATE_CORRECTION_SCHEMA_VERSION,
@@ -380,6 +382,7 @@ def validate_sumtally_manifest_binding(
     workspace_root: Path,
     generation: dict[str, Any],
     execution: dict[str, Any],
+    require_absolute_dose_calibration: bool = False,
 ) -> dict[str, Any]:
     from dicomxphits.workspace_recovery import validate_segment_execution_for_downstream
     from dicomxphits.segment_preflight import require_finished_preflight
@@ -397,6 +400,10 @@ def validate_sumtally_manifest_binding(
         require_finished_preflight(workspace_root)
     manifest_path = workspace_root / "segments" / "segment_manifest.json"
     manifest = load_json_object(manifest_path)
+    if require_absolute_dose_calibration:
+        require_calibrated_absolute_dose_provenance(
+            workspace_dose_calibration_status(workspace_root, manifest)
+        )
     research_exception = None
     if research_context or os.path.lexists(workspace_root / "analysis/segment_execution_summary.json"):
         segment_summary = load_json_object(
@@ -672,6 +679,10 @@ def validate_sumtally_contract(
         raise ValueError("Sumtally generation summary is missing rt_dose_conversion_hint")
     if bool(hint.get("is_beam_mu_output")) is not IS_BEAM_MU_OUTPUT:
         raise ValueError("PR E does not accept per-beam beamMU Sumtally output")
+    if hint.get("absolute_dose_calibrated") is False:
+        raise ValueError(
+            "Absolute-dose (GY) RTDOSE is blocked for uncalibrated workspaces"
+        )
     if hint.get("input_dose_state") != INPUT_DOSE_STATE:
         raise ValueError("Unsupported input_dose_state for PR E")
     if hint.get("sumtally_normalization") != SUMTALLY_NORMALIZATION:
@@ -1262,6 +1273,7 @@ def _prepare_rtdose_locked(
             workspace_root=workspace_root,
             generation=generation,
             execution=execution,
+            require_absolute_dose_calibration=True,
         )
         base_factor, base_factor_reason = validate_sumtally_contract(
             generation,
@@ -1630,6 +1642,7 @@ def _run_rtdose_locked(
             workspace_root=workspace_root,
             generation=generation,
             execution=execution,
+            require_absolute_dose_calibration=True,
         )
         if prepare_summary.get("research_exception") != current_sumtally_binding.get("research_exception"):
             raise ValueError("RTDOSE research exception audit marker is missing or changed")

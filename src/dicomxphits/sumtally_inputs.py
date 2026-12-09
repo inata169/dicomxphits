@@ -699,6 +699,49 @@ def inject_sumtally_include_into_target_tallies(
     return result
 
 
+def replace_dump_source_section_with_dummy(
+    lines: list[str],
+    preferred_eol: str,
+) -> list[str]:
+    """Replace any ``s-type = 17`` or ``dump =`` ``[Source]`` block with a dummy ``s-type = 1`` block."""
+    result: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if re.match(r"^\s*\[\s*s\s*o\s*u\s*r\s*c\s*e\s*\]", line, re.IGNORECASE):
+            j = i + 1
+            while j < len(lines) and not re.match(r"^\s*\[", lines[j]):
+                j += 1
+            body = lines[i + 1 : j]
+            uses_dump = any(
+                re.match(r"^\s*(?:s-type\s*=\s*17\b|dump\s*=)", entry, re.IGNORECASE)
+                for entry in body
+            )
+            if uses_dump:
+                result.append(line)
+                result.extend(
+                    [
+                        f" $ Dummy s-type = 1 source for icntl = 13 Sumtally (no .dmp dependency){preferred_eol}",
+                        f" totfact = 1.0{preferred_eol}",
+                        f" s-type = 1{preferred_eol}",
+                        f" proj = photon{preferred_eol}",
+                        f" e0 = 1.0{preferred_eol}",
+                        f" r0 = 0.0{preferred_eol}",
+                        f" z0 = 0.0{preferred_eol}",
+                        f" z1 = 0.0{preferred_eol}",
+                        f" dir = 1.0{preferred_eol}",
+                        preferred_eol,
+                    ]
+                )
+            else:
+                result.extend(lines[i:j])
+            i = j
+            continue
+        result.append(line)
+        i += 1
+    return result
+
+
 def generate_sum_inp(
     base_inp_path: Path,
     out_files: list[tuple[str, float]],
@@ -843,6 +886,7 @@ def generate_sum_inp(
                 result.append(f"  icntl = 13{eol}")
         new_lines = result
 
+    new_lines = replace_dump_source_section_with_dummy(new_lines, preferred_eol)
     new_lines = inject_sumtally_include_into_target_tallies(new_lines, tally_patterns, sumtally_filename)
     new_lines = disable_non_target_tally_sections(new_lines, tally_patterns, sumtally_filename)
 
