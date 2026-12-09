@@ -145,6 +145,52 @@ def apply_iec_gantry_target_origin_transform(
     )
 
 
+def transform_collimator_aperture_to_tally_bounds_mm(
+    x_min_mm: float,
+    x_max_mm: float,
+    y_min_mm: float,
+    y_max_mm: float,
+    *,
+    gantry_deg: float,
+    collimator_deg: float,
+    couch_deg: float = 0.0,
+) -> dict[str, float]:
+    """Map collimator-local DICOM aperture corners into the unrotated PHITS 3D tally frame."""
+    if not math.isclose(float(couch_deg), 0.0, abs_tol=1.0e-9):
+        raise GantryGeometryContractError(
+            "tally coverage transform supports couch angle 0 degrees only"
+        )
+    c_rad = math.radians(float(collimator_deg))
+    cos_c = _snap_zero(math.cos(c_rad))
+    sin_c = _snap_zero(math.sin(c_rad))
+    # Gantry transform B_tr3^T using identical rows as _runtime_accelerator_transforms / tr3.
+    b_rows = gantry_rotation_tr_rows(gantry_deg)
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for xc in (float(x_min_mm), float(x_max_mm)):
+        for yc in (float(y_min_mm), float(y_max_mm)):
+            # Step 1: DICOM collimator +X maps to PHITS local -X before tr2.
+            x1 = -xc
+            y1 = yc
+            # Step 2: PHITS m=1 tr2 applies B_tr2^T (c21 = 0, c31 = 0).
+            x2 = cos_c * x1 + sin_c * y1
+            y2 = -sin_c * x1 + cos_c * y1
+            # z2 = 0.0
+            # Step 3: PHITS m=1 tr3 applies B_tr3^T to map into patient/tally coordinates.
+            xs.append(_snap_zero(b_rows[0][0] * x2 + b_rows[1][0] * y2))
+            ys.append(_snap_zero(b_rows[0][1] * x2 + b_rows[1][1] * y2))
+            zs.append(_snap_zero(b_rows[0][2] * x2 + b_rows[1][2] * y2))
+    return {
+        "x_min_mm": min(xs),
+        "x_max_mm": max(xs),
+        "y_min_mm": min(ys),
+        "y_max_mm": max(ys),
+        "z_min_mm": min(zs),
+        "z_max_mm": max(zs),
+    }
+
+
 def render_vsm_source_transform_tr4(
     *,
     gantry_deg: float,

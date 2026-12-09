@@ -35,6 +35,7 @@ from dicomxphits.gantry_geometry import (
     LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
     bind_current_gantry_geometry_contract,
     bind_local_vsm_gantry_geometry_contract,
+    transform_collimator_aperture_to_tally_bounds_mm,
 )
 from dicomxphits.local_vsm_source import (
     DEFAULT_VSM_MANIFEST_NAME,
@@ -589,15 +590,23 @@ def persist_rectangular_manifest_paths(
 def _evaluate_tally_coverage_advisory(
     manifest: dict[str, Any],
     calculation_config: NormalizedCalculationConfig,
+    prepared_segments: list[dict[str, Any]] = (),
     geometries: list[dict[str, Any]] = (),
 ) -> dict[str, Any] | None:
-    """Return a structured advisory when active apertures exceed 3D tally X/Y bounds."""
+    """Return a structured advisory when rotated active apertures exceed 3D tally bounds."""
     from decimal import Decimal
 
-    x_min_mm = calculation_config.edge_min_cm[0] * Decimal("10")
-    x_max_mm = calculation_config.edge_max_cm[0] * Decimal("10")
-    y_min_mm = calculation_config.edge_min_cm[1] * Decimal("10")
-    y_max_mm = calculation_config.edge_max_cm[1] * Decimal("10")
+    x_min_mm = float(calculation_config.edge_min_cm[0] * Decimal("10"))
+    x_max_mm = float(calculation_config.edge_max_cm[0] * Decimal("10"))
+    y_min_mm = float(calculation_config.edge_min_cm[1] * Decimal("10"))
+    y_max_mm = float(calculation_config.edge_max_cm[1] * Decimal("10"))
+    z_min_mm = float(calculation_config.edge_min_cm[2] * Decimal("10"))
+    z_max_mm = float(calculation_config.edge_max_cm[2] * Decimal("10"))
+    axis_bounds = {
+        "x": (x_min_mm, x_max_mm),
+        "y": (y_min_mm, y_max_mm),
+        "z": (z_min_mm, z_max_mm),
+    }
 
     decision = manifest.get(PUBLIC_APERTURE_DECISION_FIELD)
     cp_rows = (
@@ -605,39 +614,106 @@ def _evaluate_tally_coverage_advisory(
         if isinstance(decision, dict) and isinstance(decision.get("control_points"), list)
         else []
     )
-    candidates = list(cp_rows)
-    if not candidates:
-        for geom in geometries:
-            jaws = geom.get("jaw_positions_cm") or {}
-            candidates.append(
-                {
-                    "segment_id": geom.get("segment_id"),
-                    "x_min_mm": str(Decimal(str(jaws.get("x1", 0))) * Decimal("10")),
-                    "x_max_mm": str(Decimal(str(jaws.get("x2", 0))) * Decimal("10")),
-                    "y_min_mm": str(Decimal(str(jaws.get("y1", 0))) * Decimal("10")),
-                    "y_max_mm": str(Decimal(str(jaws.get("y2", 0))) * Decimal("10")),
-                }
-            )
-    exceeding: list[dict[str, Any]] = []
-    for row in candidates:
-        if not isinstance(row, dict):
+    cp_by_beam: dict[int, list[dict[str, Any]]] = {}
+    cp_by_beam_and_index: dict[tuple[int, int], dict[str, Any]] = {}
+    for row in cp_rows:
+        if not isinstance(row, dict) or row.get("beam_number") is None:
             continue
-        cx0 = Decimal(str(row["x_min_mm"]))
-        cx1 = Decimal(str(row["x_max_mm"]))
-        cy0 = Decimal(str(row["y_min_mm"]))
-        cy1 = Decimal(str(row["y_max_mm"]))
-        if cx0 < x_min_mm or cx1 > x_max_mm or cy0 < y_min_mm or cy1 > y_max_mm:
+        bnum = int(row["beam_number"])
+        cp_by_beam.setdefault(bnum, []).append(row)
+        if row.get("control_point_index") is not None:
+            cp_by_beam_and_index[(bnum, int(row["control_point_index"]))] = row
+
+    evaluations: list[tuple[dict[str, Any], float, float, float]] = []
+    if prepared_segments and geometries:
+        for segment, geom in zip(prepared_segments, geometries):
+            angles = geom.get("angles_deg") or {}
+            g_deg = float(angles.get("gantry", 0.0))
+            c_deg = float(angles.get("collimator", 0.0))
+            t_deg = float(angles.get("couch", 0.0))
+            raw_bnum = segment.get("beam_number")
+            raw_sidx = segment.get("segment_index")
+            matched_rows: list[dict[str, Any]] = []
+            if raw_bnum is not None and raw_sidx is not None:
+                exact_cp = cp_by_beam_and_index.get((int(raw_bnum), int(raw_sidx)))
+                if exact_cp is not None:
+                    matched_rows = [exact_cp]
+            if not matched_rows and raw_bnum is not None:
+                matched_rows = cp_by_beam.get(int(raw_bnum), [])
+            if not matched_rows:
+                jaws = geom.get("jaw_positions_cm") or {}
+                matched_rows = [
+                    {
+                        "segment_id": geom.get("segment_id"),
+                        "x_min_mm": str(Decimal(str(jaws.get("x1", 0))) * Decimal("10")),
+                        "x_max_mm": str(Decimal(str(jaws.get("x2", 0))) * Decimal("10")),
+                        "y_min_mm": str(Decimal(str(jaws.get("y1", 0))) * Decimal("10")),
+                        "y_max_mm": str(Decimal(str(jaws.get("y2", 0))) * Decimal("10")),
+                    }
+                ]
+            for row in matched_rows:
+                evaluations.append(
+                    (
+                        {
+                            "segment_id": segment.get("segment_id") or geom.get("segment_id"),
+                            **row,
+                        },
+                        g_deg,
+                        c_deg,
+                        t_deg,
+                    )
+                )
+    else:
+        for row in cp_rows:
+            if isinstance(row, dict):
+                evaluations.append((row, 0.0, 0.0, 0.0))
+
+    eps = 1.0e-9
+    exceeding: list[dict[str, Any]] = []
+    for row, g_deg, c_deg, t_deg in evaluations:
+        transformed = transform_collimator_aperture_to_tally_bounds_mm(
+            float(row["x_min_mm"]),
+            float(row["x_max_mm"]),
+            float(row["y_min_mm"]),
+            float(row["y_max_mm"]),
+            gantry_deg=g_deg,
+            collimator_deg=c_deg,
+            couch_deg=t_deg,
+        )
+        exceeded_axes = [
+            axis
+            for axis, (low_lim, high_lim) in axis_bounds.items()
+            if transformed[f"{axis}_min_mm"] < low_lim - eps
+            or transformed[f"{axis}_max_mm"] > high_lim + eps
+        ]
+        if exceeded_axes:
             exceeding.append(
                 {
                     **(
-                        {"beam_number": row["beam_number"], "control_point_index": row.get("control_point_index")}
-                        if "beam_number" in row
-                        else {"segment_id": row.get("segment_id")}
+                        {"segment_id": row["segment_id"]}
+                        if row.get("segment_id") is not None
+                        else {}
                     ),
-                    "x_min_mm": row["x_min_mm"],
-                    "x_max_mm": row["x_max_mm"],
-                    "y_min_mm": row["y_min_mm"],
-                    "y_max_mm": row["y_max_mm"],
+                    **(
+                        {
+                            "beam_number": row["beam_number"],
+                            "control_point_index": row.get("control_point_index"),
+                        }
+                        if "beam_number" in row
+                        else {}
+                    ),
+                    "gantry_angle_deg": g_deg,
+                    "collimator_angle_deg": c_deg,
+                    "exceeded_axes": exceeded_axes,
+                    "collimator_bounds_mm": {
+                        "x_min_mm": row["x_min_mm"],
+                        "x_max_mm": row["x_max_mm"],
+                        "y_min_mm": row["y_min_mm"],
+                        "y_max_mm": row["y_max_mm"],
+                    },
+                    "tally_frame_bounds_mm": {
+                        key: round(val, 4) for key, val in transformed.items()
+                    },
                 }
             )
     if not exceeding:
@@ -645,10 +721,18 @@ def _evaluate_tally_coverage_advisory(
     return {
         "status": "advisory_aperture_exceeds_3d_tally_transverse_bounds",
         "tally_transverse_bounds_mm": {
-            "x_min": format(x_min_mm.normalize(), "f"),
-            "x_max": format(x_max_mm.normalize(), "f"),
-            "y_min": format(y_min_mm.normalize(), "f"),
-            "y_max": format(y_max_mm.normalize(), "f"),
+            "x_min": format(calculation_config.edge_min_cm[0] * Decimal("10"), "f").rstrip("0").rstrip(".") or "0",
+            "x_max": format(calculation_config.edge_max_cm[0] * Decimal("10"), "f").rstrip("0").rstrip(".") or "0",
+            "y_min": format(calculation_config.edge_min_cm[1] * Decimal("10"), "f").rstrip("0").rstrip(".") or "0",
+            "y_max": format(calculation_config.edge_max_cm[1] * Decimal("10"), "f").rstrip("0").rstrip(".") or "0",
+        },
+        "tally_bounds_mm": {
+            "x_min": x_min_mm,
+            "x_max": x_max_mm,
+            "y_min": y_min_mm,
+            "y_max": y_max_mm,
+            "z_min": z_min_mm,
+            "z_max": z_max_mm,
         },
         "default_tally_mutated": False,
         "exceeding_control_points": exceeding,
@@ -848,7 +932,7 @@ def generate_rectangular_phits_workspace(
         )
 
     tally_coverage_advisory = _evaluate_tally_coverage_advisory(
-        manifest, effective_calculation_config, geometries
+        manifest, effective_calculation_config, prepared_segments, geometries
     )
     summary = {
         "case_id": manifest.get("case_id"),

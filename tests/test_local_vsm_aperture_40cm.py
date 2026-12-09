@@ -220,13 +220,17 @@ def _install_custom_aperture_manifest(
     cp_x_max: str | None = None,
     cp_y_min: str | None = None,
     cp_y_max: str | None = None,
+    seg1_gantry: float = 0.0,
+    seg1_collimator: float = 0.0,
+    seg2_gantry: float = 90.0,
+    seg2_collimator: float = 15.0,
 ) -> None:
     seg1 = rectangular_segment(
         segment_id="seg_b0001_s0000",
         beam_number=1,
         segment_index=0,
-        gantry_angle_deg=0.0,
-        collimator_angle_deg=0.0,
+        gantry_angle_deg=seg1_gantry,
+        collimator_angle_deg=seg1_collimator,
         resolved_jaw_positions_mm={"x1": x1, "x2": x2, "y1": y1, "y2": y2},
         resolved_mlc_positions_mm={"bank_a": [x1] * 80, "bank_b": [x2] * 80},
         beam_meterset_mu=100.0,
@@ -238,8 +242,8 @@ def _install_custom_aperture_manifest(
         segment_id="seg_b0001_s0001",
         beam_number=1,
         segment_index=1,
-        gantry_angle_deg=90.0,
-        collimator_angle_deg=15.0,
+        gantry_angle_deg=seg2_gantry,
+        collimator_angle_deg=seg2_collimator,
         resolved_jaw_positions_mm={"x1": x1, "x2": x2, "y1": y1, "y2": y2},
         resolved_mlc_positions_mm={"bank_a": [x1] * 80, "bank_b": [x2] * 80},
         beam_meterset_mu=100.0,
@@ -554,15 +558,15 @@ def test_tally_coverage_advisory_and_40cm_downsteam_lifecycle(
             vsm_source_dir=vsm_dir,
         )
 
-    # 3. Custom calculation_config covering +/-220 mm clears advisory and completes run -> Sumtally (RELATIVE) -> blocks GY RTDOSE.
+    # 3. Custom calculation_config covering rotated 40 x 40 cm2 clears advisory and completes run -> Sumtally (RELATIVE) -> blocks GY RTDOSE.
     calc_cfg = tmp_path / "calc_40cm.json"
     calc_cfg.write_text(
         json.dumps(
             {
                 "schema_version": "dicomxphits_public_calculation_config_v1",
                 "dose_tally_3d": {
-                    "center_min_mm": [-220, -220, -100],
-                    "center_max_mm": [220, 220, 200],
+                    "center_min_mm": [-260, -260, -260],
+                    "center_max_mm": [260, 260, 260],
                     "voxel_size_mm": [10, 10, 10],
                 },
             }
@@ -644,3 +648,93 @@ def test_tally_coverage_advisory_and_40cm_downsteam_lifecycle(
             rtplan_path=rtplan,
             ct_reference_dicom=ct_ref,
         )
+
+
+def test_rotated_aperture_tally_coverage_advisory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vsm_dir, _ = _write_vsm_handoff_dir(tmp_path / "vsm", max_field_cm=40.0)
+    rtplan, assets, ct_ref, paths = _write_ct_handoff_fixture(tmp_path)
+
+    # 30 x 30 cm2 (+/-150 mm) at gantry=0, collimator=0 fits inside +/-151.5 mm and +/-101.5..+201.5 mm -> no advisory.
+    _install_custom_aperture_manifest(
+        monkeypatch,
+        x1=-150.0,
+        x2=150.0,
+        y1=-150.0,
+        y2=150.0,
+        seg1_gantry=0.0,
+        seg1_collimator=0.0,
+        seg2_gantry=0.0,
+        seg2_collimator=0.0,
+    )
+    ws_unrot = prepare_public_3dcrt_workspace(
+        rtplan_path=rtplan,
+        workspace_root=tmp_path / "ws_30_g0_c0",
+        paths=paths,
+        ct_datfiles_root=assets,
+        ct_reference_dicom=ct_ref,
+        confirmed_non_patient_phantom=True,
+        maxcas=10,
+        maxbch=2,
+        omp_threads=2,
+        vsm_source_dir=vsm_dir,
+    )
+    assert "tally_coverage_advisory" not in ws_unrot["phits_generation"]
+
+    # 30 x 30 cm2 at gantry=0, collimator=45 reaches +/-212.13 mm in X/Y -> advisory required!
+    _install_custom_aperture_manifest(
+        monkeypatch,
+        x1=-150.0,
+        x2=150.0,
+        y1=-150.0,
+        y2=150.0,
+        seg1_gantry=0.0,
+        seg1_collimator=45.0,
+        seg2_gantry=0.0,
+        seg2_collimator=45.0,
+    )
+    ws_c45 = prepare_public_3dcrt_workspace(
+        rtplan_path=rtplan,
+        workspace_root=tmp_path / "ws_30_g0_c45",
+        paths=paths,
+        ct_datfiles_root=assets,
+        ct_reference_dicom=ct_ref,
+        confirmed_non_patient_phantom=True,
+        maxcas=10,
+        maxbch=2,
+        omp_threads=2,
+        vsm_source_dir=vsm_dir,
+    )
+    adv_c45 = ws_c45["phits_generation"]["tally_coverage_advisory"]
+    assert adv_c45["exceeding_control_points"][0]["exceeded_axes"] == ["x", "y"]
+    assert adv_c45["exceeding_control_points"][0]["tally_frame_bounds_mm"]["x_max_mm"] == pytest.approx(212.132, abs=1.0e-3)
+    assert adv_c45["exceeding_control_points"][0]["tally_frame_bounds_mm"]["y_max_mm"] == pytest.approx(212.132, abs=1.0e-3)
+
+    # 30 x 30 cm2 at gantry=90, collimator=0 maps collimator X onto tally Z (-150 mm < -101.5 mm) -> advisory required!
+    _install_custom_aperture_manifest(
+        monkeypatch,
+        x1=-150.0,
+        x2=150.0,
+        y1=-150.0,
+        y2=150.0,
+        seg1_gantry=90.0,
+        seg1_collimator=0.0,
+        seg2_gantry=90.0,
+        seg2_collimator=0.0,
+    )
+    ws_g90 = prepare_public_3dcrt_workspace(
+        rtplan_path=rtplan,
+        workspace_root=tmp_path / "ws_30_g90_c0",
+        paths=paths,
+        ct_datfiles_root=assets,
+        ct_reference_dicom=ct_ref,
+        confirmed_non_patient_phantom=True,
+        maxcas=10,
+        maxbch=2,
+        omp_threads=2,
+        vsm_source_dir=vsm_dir,
+    )
+    adv_g90 = ws_g90["phits_generation"]["tally_coverage_advisory"]
+    assert adv_g90["exceeding_control_points"][0]["exceeded_axes"] == ["z"]
+    assert adv_g90["exceeding_control_points"][0]["tally_frame_bounds_mm"]["z_min_mm"] == pytest.approx(-150.0, abs=1.0e-6)
