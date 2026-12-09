@@ -12,8 +12,8 @@ from pathlib import Path
 
 from dicomxphits.phits_observation_format import (
     LIVE_PARSERS, MAX_HEADER_BYTES, MAX_TALLY_BYTES, ObservationError, checkpoint,
-    paired_isocenter_error, parse_batch, parse_identity, prepared_contract,
-    require,
+    paired_isocenter_error, parse_batch, parse_identity, parse_identity_with_version,
+    prepared_contract, require,
 )
 from dicomxphits.segment_retry import digest_object
 
@@ -157,11 +157,12 @@ class Observer:
             header, _ = read_snapshot(self.staging, self.staging / "phits.out", MAX_HEADER_BYTES, deadline, prefix=True)
             with self.lock:
                 stdout = bytes(self.stdout)
-            parser = parse_identity(header, stdout, self.runtime["threads"])
+            parser, phits_out_version = parse_identity_with_version(header, stdout, self.runtime["threads"])
         except (OSError, ValueError, UnicodeError):
             self.batch.reject("unsupported-identity")
             self.error.reject("unsupported-identity")
             parser = None
+            phits_out_version = None
         if parser:
             try:
                 raw, signature = read_snapshot(self.staging, self.staging / "batch.out", MAX_HEADER_BYTES, deadline)
@@ -176,7 +177,8 @@ class Observer:
                 error, es = read_snapshot(self.staging, self.error_path, MAX_TALLY_BYTES, deadline)
                 result = paired_isocenter_error(
                     dose, error, self.mesh, self.runtime["maxcas"], deadline,
-                    live_maxbch=self.runtime["maxbch"], live_numeric=True)
+                    live_maxbch=self.runtime["maxbch"], live_numeric=True,
+                    expected_phits_out_version=phits_out_version)
                 self.error.offer((ds, es), result, time.monotonic())
             except (OSError, ValueError, UnicodeError) as exc:
                 self.error.reject(reason_for(exc))

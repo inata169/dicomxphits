@@ -438,6 +438,15 @@ relative paths and does not run an external tool during setup validation. A
 future or nonstandard layout remains usable through the explicit custom-layout
 controls; the GUI does not silently fall back to the serial PHITS executable.
 
+For PHITS `3.37` Windows OpenMP outputs, live observation, terminal finalization
+evidence, partial-tally RT Dose export, Structure `r.err`, and standalone ROI
+statistics accept bounded `3.37x` patch-series version markers (`Version =
+3.37[0-9]` in `phits.out`, and `msdl: {\it calculated by \PHITS}` with 1 or 2
+spaces and `3.37` or `3.37[0-9]` in tallies) while enforcing exact raw-marker
+pairing and failing closed on mixed patches or non-`3.37x` versions. Real PHITS
+`3.371` outputs have not yet been empirically verified in this repository;
+verify a single synthetic phantom run when switching to `3.371`.
+
 No PHITS or RTphits official distribution file is bundled in this tree.
 The user's separately obtained licensed installations are external
 prerequisites. The optional Windows CT2PHITS frontend requires the user-supplied
@@ -643,7 +652,8 @@ inclusive voxel-centre convention, limits, evidence, and downstream guards.
 
 ## Independent PHITS ROI Statistics GUI
 
-The standalone ROI tool analyses a **completed** PHITS 3.37 (or legacy PHITS 3.35) T-Deposit xyz/xy
+The standalone ROI tool analyses a **completed** PHITS 3.37-series (`3.37x`,
+bounded to `3.37` or `3.37[0-9]` with exact raw-marker pairing) or legacy PHITS 3.35 T-Deposit xyz/xy
 `isumtally=2` Sumtally combined dose and its matching relative-error output.
 It does not run PHITS, Sumtally, or DICOM conversion, and it does not change
 the guided workflow's completion state. From the repository root on Windows,

@@ -591,3 +591,96 @@ def test_previously_issued_phits_335_receipt_verifies_read_only(tmp_path, monkey
     log_path.write_text(log_path.read_text().replace("3.350", "3.370"))
     with pytest.raises(ValueError):
         verify(root, rtplan=inputs.rtplan, ct_reference=inputs.ct_reference)
+
+
+@pytest.mark.parametrize("route", ["stack_overflow", "post_batch"])
+@pytest.mark.parametrize("tally_marker,one_space", [("3.37", False), ("3.371", True)])
+def test_partial_tally_accepts_phits_3371_with_matching_or_2digit_msdl(
+    tmp_path, route, tally_marker, one_space
+):
+    is_post_batch = route == "post_batch"
+    root, inputs, staging, _, _ = case(
+        tmp_path,
+        exit_code=7 if is_post_batch else STACK_OVERFLOW,
+        stdout=_FINAL_STDOUT if is_post_batch else "",
+        phits_version="3.37",
+    )
+    staging_dir = root / staging
+    phits_out = staging_dir / "phits.out"
+    phits_out.write_text(
+        phits_out.read_text(encoding="utf-8").replace("Version =  3.370", "Version =  3.371"),
+        encoding="utf-8",
+    )
+    space = " " if one_space else "  "
+    replacement_msdl = rf"msdl: {{\it calculated by \PHITS{space}{tally_marker}}}".encode("ascii")
+    for name in ("deposit-target-3D.out", "deposit-target-3D_err.out", "deposit-pdd.out"):
+        tally_path = staging_dir / "segments/seg_b0001_s0000" / name
+        tally_path.write_bytes(
+            tally_path.read_bytes().replace(rb"msdl: {\it calculated by \PHITS  3.37}", replacement_msdl)
+        )
+    # Rebind staging and summary digests to the authored 3.371 synthetic outputs.
+    import hashlib
+    summary_path = root / _SUMMARY
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    seg_result = summary["segments"][0]
+    retained = seg_result["retained_staging"]
+    for item in retained["outputs"]:
+        out_path = staging_dir / item["output_path"]
+        raw = out_path.read_bytes()
+        item["size"] = len(raw)
+        item["sha256"] = hashlib.sha256(raw).hexdigest()
+        if item["output_path"] == "phits.out":
+            seg_result["phits_out_sha256"] = item["sha256"]
+            (root / "segments/seg_b0001_s0000/phits.out").write_bytes(raw)
+            if is_post_batch:
+                seg_result["terminal_evidence"]["logs"]["phits_out"] = dict(item)
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    frozen = preview(root, staging, inputs)
+    assert frozen["plan"]["snapshot"]["saved_batches"] == 3
+    if is_post_batch:
+        assert frozen["plan"]["snapshot"]["failure_evidence"]["route"] == "bound_post_batch"
+
+
+@pytest.mark.parametrize(
+    "mismatch_kind",
+    ["log_3370_vs_tally_3371", "dose_337_vs_err_3371", "primary_3371_vs_pdd_337", "unsupported_3380", "unsupported_33710"],
+)
+def test_partial_tally_rejects_337x_patch_mismatches_and_out_of_range_versions(tmp_path, mismatch_kind):
+    import hashlib
+    root, inputs, staging, _, _ = case(tmp_path, phits_version="3.37")
+    staging_dir = root / staging
+    seg_dir = staging_dir / "segments/seg_b0001_s0000"
+    phits_out = staging_dir / "phits.out"
+    if mismatch_kind == "log_3370_vs_tally_3371":
+        for name in ("deposit-target-3D.out", "deposit-target-3D_err.out", "deposit-pdd.out"):
+            p = seg_dir / name
+            p.write_bytes(p.read_bytes().replace(rb"msdl: {\it calculated by \PHITS  3.37}", rb"msdl: {\it calculated by \PHITS 3.371}"))
+    elif mismatch_kind == "dose_337_vs_err_3371":
+        p = seg_dir / "deposit-target-3D_err.out"
+        p.write_bytes(p.read_bytes().replace(rb"msdl: {\it calculated by \PHITS  3.37}", rb"msdl: {\it calculated by \PHITS  3.371}"))
+    elif mismatch_kind == "primary_3371_vs_pdd_337":
+        phits_out.write_text(phits_out.read_text().replace("Version =  3.370", "Version =  3.371"), encoding="utf-8")
+        for name in ("deposit-target-3D.out", "deposit-target-3D_err.out"):
+            p = seg_dir / name
+            p.write_bytes(p.read_bytes().replace(rb"msdl: {\it calculated by \PHITS  3.37}", rb"msdl: {\it calculated by \PHITS  3.371}"))
+    elif mismatch_kind == "unsupported_3380":
+        phits_out.write_text(phits_out.read_text().replace("Version =  3.370", "Version =  3.380"), encoding="utf-8")
+    elif mismatch_kind == "unsupported_33710":
+        phits_out.write_text(phits_out.read_text().replace("Version =  3.370", "Version =  3.3710"), encoding="utf-8")
+
+    summary_path = root / _SUMMARY
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    seg_result = summary["segments"][0]
+    for item in seg_result["retained_staging"]["outputs"]:
+        out_path = staging_dir / item["output_path"]
+        raw = out_path.read_bytes()
+        item["size"] = len(raw)
+        item["sha256"] = hashlib.sha256(raw).hexdigest()
+        if item["output_path"] == "phits.out":
+            seg_result["phits_out_sha256"] = item["sha256"]
+            (root / "segments/seg_b0001_s0000/phits.out").write_bytes(raw)
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"PHITS log|Retained depth tally|pair-mismatch|unsupported-identity"):
+        preview(root, staging, inputs)

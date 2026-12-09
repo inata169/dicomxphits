@@ -1474,3 +1474,63 @@ def test_combined_pair_accepts_legacy_335_read_only_and_rejects_mixed_versions(
     exec_path.write_text(json.dumps(execution), encoding="utf-8")
     with pytest.raises(StructureRelativeErrorUnavailable, match="stale or mismatched"):
         module._current_combined_source(workspace)
+
+
+@pytest.mark.parametrize(
+    "msdl_line",
+    [
+        r"msdl: {\it calculated by \PHITS  3.371}",
+        r"msdl: {\it calculated by \PHITS 3.371}",
+    ],
+)
+def test_validate_combined_tally_pair_accepts_3371_patch_markers(tmp_path: Path, msdl_line: str):
+    sum_input = tmp_path / "sum.inp"
+    dose_output = tmp_path / "dose.out"
+    error_output = tmp_path / "dose_err.out"
+    sum_input.write_text(_deck(), encoding="utf-8")
+    dose_output.write_bytes(
+        _tally("dose", [10.0, 8.0, 6.0, 4.0], phits_version="3.37").replace(
+            rb"msdl: {\it calculated by \PHITS  3.37}",
+            msdl_line.encode("ascii"),
+        )
+    )
+    error_output.write_bytes(
+        _tally("error", [0.1, 0.0, 0.3, 0.2], phits_version="3.37").replace(
+            rb"msdl: {\it calculated by \PHITS  3.37}",
+            msdl_line.encode("ascii"),
+        )
+    )
+    pair = validate_combined_tally_pair(
+        dose_path=dose_output,
+        error_path=error_output,
+        sum_input_path=sum_input,
+        expected_geometry=GEOMETRY,
+    )
+    assert pair["semantics"] == PAIR_SEMANTICS
+
+
+@pytest.mark.parametrize(
+    "dose_ver,err_ver",
+    [
+        ("3.37", "3.371"),
+        ("3.370", "3.371"),
+        ("3.3710", "3.3710"),
+        ("3.38", "3.38"),
+    ],
+)
+def test_validate_combined_tally_pair_rejects_mixed_patch_or_out_of_range(
+    tmp_path: Path, dose_ver: str, err_ver: str
+):
+    sum_input = tmp_path / "sum.inp"
+    dose_output = tmp_path / "dose.out"
+    error_output = tmp_path / "dose_err.out"
+    sum_input.write_text(_deck(), encoding="utf-8")
+    dose_output.write_bytes(_tally("dose", [10.0, 8.0, 6.0, 4.0], phits_version=dose_ver))
+    error_output.write_bytes(_tally("error", [0.1, 0.0, 0.3, 0.2], phits_version=err_ver))
+    with pytest.raises(StructureRelativeErrorUnavailable):
+        validate_combined_tally_pair(
+            dose_path=dose_output,
+            error_path=error_output,
+            sum_input_path=sum_input,
+            expected_geometry=GEOMETRY,
+        )

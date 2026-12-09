@@ -464,3 +464,73 @@ def test_mixed_or_unknown_version_pair_fails_closed(tmp_path: Path, error_versio
     )
     with pytest.raises(roi.AnalysisError, match="invalid combined pair"):
         roi.analyse(case)
+
+
+@pytest.mark.parametrize(
+    "msdl_line",
+    [
+        r"msdl: {\it calculated by \PHITS  3.371}",
+        r"msdl: {\it calculated by \PHITS 3.371}",
+    ],
+)
+def test_roi_stats_accepts_3371_patch_markers_with_337_semantics(tmp_path: Path, msdl_line: str):
+    mesh = Mesh("Synthetic combined dose", "dose.out", (2, 2, 1),
+                ((-.2, .2), (-.2, .2), (-.2, .2)))
+    case = fixture(tmp_path, mesh, np.ones(mesh.counts), np.ones(mesh.counts) * .1)
+    case["radius_cm"] = .19
+    source = Path(case["source"])
+    dose_path = source / case["dose"]
+    error_path = source / case["error"]
+    dose_raw = dose_path.read_bytes().replace(
+        rb"msdl: {\it calculated by \PHITS  3.37}", msdl_line.encode("ascii")
+    )
+    error_raw = error_path.read_bytes().replace(
+        rb"msdl: {\it calculated by \PHITS  3.37}", msdl_line.encode("ascii")
+    )
+    dose_path.write_bytes(dose_raw)
+    error_path.write_bytes(error_raw)
+    _mesh, _values, _errors, metadata = roi.parse_pair(dose_raw, error_raw)
+    generation = json.loads((source / case["generation"]).read_text())
+    geometry = generation["tally_geometry_binding"]["mesh_geometry"]
+    execution_path = source / case["execution"]
+    execution = json.loads(execution_path.read_text())
+    execution["expected_sumtally_output_sha256"] = roi.digest(dose_raw)
+    execution["expected_sumtally_output_after_run"] = {"sha256": roi.digest(dose_raw)}
+    execution["combined_relative_error_evidence"] = {
+        "schema_version": "dicomxphits_sumtally_relative_error_pair_v1",
+        "semantics": "phits_3_37_sumtally_isumtally_2_relative_error_v1",
+        "validated": True,
+        "dose_sha256": roi.digest(dose_raw),
+        "error_sha256": roi.digest(error_raw),
+        "sum_input_sha256": generation["sum_input_sha256"],
+        "mesh_geometry_sha256": tally_mesh_geometry_sha256(geometry),
+        "cell_count": mesh.cells,
+        "pair_metadata_sha256": roi.canonical_manifest_digest(metadata),
+    }
+    execution_path.write_text(json.dumps(execution))
+    assert roi.analyse(case)["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "dose_ver,err_ver",
+    [
+        ("3.37", "3.371"),
+        ("3.370", "3.371"),
+        ("3.3710", "3.3710"),
+        ("3.38", "3.38"),
+    ],
+)
+def test_roi_stats_rejects_mixed_patch_or_out_of_range_versions(
+    tmp_path: Path, dose_ver: str, err_ver: str
+):
+    mesh = Mesh("Synthetic combined dose", "dose.out", (2, 2, 1),
+                ((-.2, .2), (-.2, .2), (-.2, .2)))
+    case = fixture(tmp_path, mesh, np.ones(mesh.counts), np.ones(mesh.counts) * .1,
+                   phits_version=dose_ver)
+    case["radius_cm"] = .19
+    source = Path(case["source"])
+    (source / case["error"]).write_bytes(
+        tally(mesh, "error", np.ones(mesh.counts) * .1, phits_version=err_ver)
+    )
+    with pytest.raises(roi.AnalysisError, match="invalid combined pair"):
+        roi.analyse(case)

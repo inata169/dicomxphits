@@ -13,8 +13,9 @@ from pathlib import Path
 import pytest
 
 from dicomxphits.phits_observation_format import (
-    Mesh, ObservationError, isocenter_flat_index, paired_isocenter_error,
-    parse_batch, parse_identity, parse_tally, prepared_contract,
+    LIVE_PARSER, Mesh, ObservationError, isocenter_flat_index, paired_isocenter_error,
+    parse_batch, parse_identity, parse_identity_with_version, parse_tally,
+    prepared_contract,
 )
 from dicomxphits.phits_observation import (
     Candidate, Observer, Presentation, SCHEMA, RELATIVE_PATH, make_observer,
@@ -517,3 +518,117 @@ def test_make_observer_accepts_phits_openmp_win_and_rejects_serial_or_335(tmp_pa
         },
     }
     assert make_observer(root, staging, source, dose, posix_context) is None
+
+
+@pytest.mark.parametrize("banner", ["3.370", "3.371", "3.379"])
+def test_live_identity_accepts_bounded_337_patch_versions(banner):
+    output = b"OpenMP PARALLEL PROCESS 1/ 2 @ IP(MPI)=0\nOpenMP PARALLEL PROCESS 2/ 2 @ IP(MPI)=0\n"
+    assert parse_identity_with_version(
+        f" Version =  {banner} ".encode("ascii"), output, 2
+    ) == (LIVE_PARSER, banner)
+
+
+@pytest.mark.parametrize("banner", ["3.360", "3.380", "3.3710", "3.37a", "3.37"])
+def test_live_identity_rejects_out_of_range_patch_versions(banner):
+    output = b"OpenMP PARALLEL PROCESS 1/ 2 @ IP(MPI)=0\nOpenMP PARALLEL PROCESS 2/ 2 @ IP(MPI)=0\n"
+    with pytest.raises(ObservationError, match="unsupported-identity"):
+        parse_identity(f" Version = {banner} ".encode("ascii"), output, 2)
+
+
+def test_live_identity_rejects_duplicate_version_lines():
+    output = b"OpenMP PARALLEL PROCESS 1/ 2 @ IP(MPI)=0\nOpenMP PARALLEL PROCESS 2/ 2 @ IP(MPI)=0\n"
+    with pytest.raises(ObservationError, match="unsupported-identity"):
+        parse_identity(b"Version = 3.370\nVersion = 3.371\n", output, 2)
+
+
+@pytest.mark.parametrize(
+    "msdl_line",
+    [
+        r"msdl: {\it calculated by \PHITS  3.37}",
+        r"msdl: {\it calculated by \PHITS 3.37}",
+        r"msdl: {\it calculated by \PHITS  3.371}",
+        r"msdl: {\it calculated by \PHITS 3.371}",
+    ],
+)
+def test_live_tally_pair_accepts_337_patch_markers_with_1_or_2_spaces(msdl_line):
+    dose_raw = tally().replace(rb"msdl: {\it calculated by \PHITS  3.37}", msdl_line.encode("ascii"))
+    error_raw = tally("error").replace(rb"msdl: {\it calculated by \PHITS  3.37}", msdl_line.encode("ascii"))
+    result = paired_isocenter_error(dose_raw, error_raw, MESH, 10, time.monotonic() + 2)
+    assert result["relative_error_percent"] == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize(
+    "bad_msdl",
+    [
+        r"msdl: {\it calculated by \PHITS   3.371}",
+        r"msdl: {\it calculated by \PHITS  3.3710}",
+        r"msdl: {\it calculated by \PHITS  3.37a}",
+        r"msdl: {\it calculated by \PHITS  3.38}",
+    ],
+)
+def test_live_tally_rejects_malformed_or_out_of_range_msdl(bad_msdl):
+    dose_raw = tally().replace(rb"msdl: {\it calculated by \PHITS  3.37}", bad_msdl.encode("ascii"))
+    error_raw = tally("error").replace(rb"msdl: {\it calculated by \PHITS  3.37}", bad_msdl.encode("ascii"))
+    with pytest.raises(ObservationError, match="unsupported-identity"):
+        paired_isocenter_error(dose_raw, error_raw, MESH, 10, time.monotonic() + 2)
+
+
+def test_live_tally_rejects_mixed_patch_pages_and_pairs():
+    # Intra-file page mismatch: page 1 is 3.37, page 2 is 3.371.
+    mixed_pages = tally().replace(
+        rb"msdl: {\it calculated by \PHITS  3.37}",
+        rb"msdl: {\it calculated by \PHITS  3.371}",
+        1,
+    )
+    with pytest.raises(ObservationError, match="unsupported-identity"):
+        paired_isocenter_error(mixed_pages, tally("error"), MESH, 10, time.monotonic() + 2)
+
+    # Inter-file pair mismatch: 3.37 vs 3.371, and 3.370 vs 3.371.
+    with pytest.raises(ObservationError, match="pair-mismatch"):
+        paired_isocenter_error(
+            tally(phits_version="3.37"),
+            tally("error", phits_version="3.371"),
+            MESH,
+            10,
+            time.monotonic() + 2,
+        )
+    with pytest.raises(ObservationError, match="pair-mismatch"):
+        paired_isocenter_error(
+            tally(phits_version="3.370"),
+            tally("error", phits_version="3.371"),
+            MESH,
+            10,
+            time.monotonic() + 2,
+        )
+
+
+@pytest.mark.parametrize(
+    "phits_out_banner,msdl_line,expected_available",
+    [
+        ("3.371", r"msdl: {\it calculated by \PHITS  3.37}", True),
+        ("3.371", r"msdl: {\it calculated by \PHITS 3.371}", True),
+        ("3.371", r"msdl: {\it calculated by \PHITS  3.371}", True),
+        ("3.370", r"msdl: {\it calculated by \PHITS 3.371}", False),
+        ("3.371", r"msdl: {\it calculated by \PHITS  3.370}", False),
+    ],
+)
+def test_observer_enforces_phits_out_and_tally_patch_consistency(
+    tmp_path, phits_out_banner, msdl_line, expected_available
+):
+    observer, _ = observer_fixture(tmp_path)
+    (observer.staging / "phits.out").write_text(f"Version = {phits_out_banner}\n", encoding="utf-8")
+    observer.dose_path.write_bytes(
+        tally().replace(rb"msdl: {\it calculated by \PHITS  3.37}", msdl_line.encode("ascii"))
+    )
+    observer.error_path.write_bytes(
+        tally("error").replace(rb"msdl: {\it calculated by \PHITS  3.37}", msdl_line.encode("ascii"))
+    )
+    observer.sample()
+    second = observer.sample()
+    assert second["batch"]["state"] == "available"
+    if expected_available:
+        assert second["error"]["state"] == "available"
+        assert second["error"]["value"] == {"relative_error_percent": 10.0}
+    else:
+        assert second["error"]["state"] == "pair-mismatch"
+        assert second["error"]["value"] is None

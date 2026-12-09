@@ -142,6 +142,8 @@ compatibility claim.
 
 This setup validation checks required paths only. It does not run PHITS or another external tool.
 
+For PHITS `3.37` output verification, `dicomxphits` accepts bounded `3.37x` patch-series markers (`Version = 3.37[0-9]` in `phits.out`, and `msdl: {\it calculated by \PHITS}` with `3.37` or `3.37[0-9]` in tallies) while enforcing exact raw-marker matching across paired files and failing closed on mixed patches or non-`3.37x` versions. Real PHITS `3.371` outputs have not yet been empirically verified here; verify one synthetic phantom run before long runs on `3.371`.
+
 Stable tool paths, runtime preferences, and the most recent Browse locations may be saved. The RT Plan, CT folder, case output, non-patient confirmation, and overwrite permission are never restored automatically.
 
 ### Continue an existing calculation after restart
