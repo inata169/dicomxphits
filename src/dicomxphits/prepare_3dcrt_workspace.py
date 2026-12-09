@@ -31,7 +31,21 @@ from dicomxphits.machine_config import (
 from dicomxphits.gantry_geometry import (
     CURRENT_GANTRY_GEOMETRY_CONTRACT,
     GANTRY_GEOMETRY_CONTRACT_FIELD,
+    LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
     bind_current_gantry_geometry_contract,
+    bind_local_vsm_gantry_geometry_contract,
+)
+from dicomxphits.local_vsm_source import (
+    DEFAULT_VSM_MANIFEST_NAME,
+    DOSE_CALIBRATION_PROVENANCE_FIELD,
+    LOCAL_VSM_SOURCE_METADATA_FIELD,
+    VSM_EXPECTED_NORMALIZATION_SCOPE,
+    VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH,
+    ValidatedLocalVsmHandoff,
+    derive_vsm_rseed,
+    validate_local_vsm_handoff,
+    validate_vsm_history_budget,
+    validate_vsm_upstream_clearance,
 )
 from dicomxphits.prepare_ct_calibration import (
     CtAssetSet,
@@ -346,6 +360,7 @@ def export_segment_manifest(
     case_id: str | None,
     workflow_mode: str,
     expected_output_name: str,
+    local_vsm: bool = False,
 ) -> tuple[dict[str, Any], Path]:
     ds = load_rtplan(rtplan_path)
     resolved_case_id = case_id or str(dcm_get(ds, "RTPlanLabel", "") or rtplan_path.stem)
@@ -377,7 +392,10 @@ def export_segment_manifest(
             for beam in dcm_get(ds, "BeamSequence", []) or []
         ]
     )
-    bind_current_gantry_geometry_contract(manifest)
+    if local_vsm:
+        bind_local_vsm_gantry_geometry_contract(manifest)
+    else:
+        bind_current_gantry_geometry_contract(manifest)
     write_outputs(case_root, manifest, beam_rows, cp_rows)
     return manifest, case_root / "segments" / "segment_manifest.json"
 
@@ -483,6 +501,7 @@ def write_ct_rectangular_phits_inputs_atomically(
     case_root: Path,
     rendered_inputs: list[tuple[dict[str, Any], str]],
     asset_set: CtAssetSet,
+    include_public_spectrum: bool = True,
 ) -> None:
     with WorkspaceOutputGuard(case_root, create_root=True) as guard:
         staging_root = guard.make_staging_directory(
@@ -502,15 +521,16 @@ def write_ct_rectangular_phits_inputs_atomically(
                 guard.write_bytes(staged_path, source.read_bytes(), overwrite=False)
                 staged_paths.append((staged_path, final_path))
 
-            spectrum_final = case_root / PUBLIC_SPECTRUM_NAME
-            guard.prepare(spectrum_final)
-            if spectrum_final.exists():
-                raise ValueError(
-                    f"refusing to overwrite existing public spectrum: {PUBLIC_SPECTRUM_NAME}"
-                )
-            spectrum_staged = staging_root / PUBLIC_SPECTRUM_NAME
-            guard.write_text(spectrum_staged, PUBLIC_SPECTRUM_TEXT, overwrite=False)
-            staged_paths.append((spectrum_staged, spectrum_final))
+            if include_public_spectrum:
+                spectrum_final = case_root / PUBLIC_SPECTRUM_NAME
+                guard.prepare(spectrum_final)
+                if spectrum_final.exists():
+                    raise ValueError(
+                        f"refusing to overwrite existing public spectrum: {PUBLIC_SPECTRUM_NAME}"
+                    )
+                spectrum_staged = staging_root / PUBLIC_SPECTRUM_NAME
+                guard.write_text(spectrum_staged, PUBLIC_SPECTRUM_TEXT, overwrite=False)
+                staged_paths.append((spectrum_staged, spectrum_final))
 
             for index, (segment, rendered_text) in enumerate(rendered_inputs, start=1):
                 staged_path = staging_root / f"{index:06d}.inp"
@@ -557,7 +577,7 @@ def generate_rectangular_phits_workspace(
     case_root: Path,
     machine_config_path: Path | None,
     manifest_path: Path | None = None,
-    apply_approved_totfact: bool = True,
+    apply_approved_totfact: bool | None = None,
     ct_asset_root: Path | None = None,
     confirmed_non_patient_phantom: bool = False,
     ct_preparation: PreparedCt2PhitsSet | None = None,
@@ -566,8 +586,12 @@ def generate_rectangular_phits_workspace(
     omp_threads: int = DEFAULT_SEGMENT_OMP_THREADS,
     calculation_config: NormalizedCalculationConfig | None = None,
     calculation_rtdose_preflight: dict[str, Any] | None = None,
+    vsm_handoff: ValidatedLocalVsmHandoff | None = None,
 ) -> dict[str, Any]:
-    bind_current_gantry_geometry_contract(manifest)
+    if vsm_handoff is not None:
+        bind_local_vsm_gantry_geometry_contract(manifest)
+    else:
+        bind_current_gantry_geometry_contract(manifest)
     maxcas = require_positive_integer(maxcas, label="maxcas")
     maxbch = require_positive_integer(maxbch, label="maxbch")
     omp_threads = require_positive_integer(omp_threads, label="omp_threads")
@@ -580,14 +604,37 @@ def generate_rectangular_phits_workspace(
     else:
         machine_config = load_machine_config(machine_config_path)
         machine_config_source = "user_supplied"
-    calibration = (
-        approved_public_model_calibration(
-            machine_config,
-            transport_geometry_contract=CURRENT_GANTRY_GEOMETRY_CONTRACT,
+    if vsm_handoff is not None:
+        if apply_approved_totfact is True:
+            approved_public_model_calibration(
+                machine_config,
+                transport_geometry_contract=LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+            )
+        validate_vsm_history_budget(
+            maxcas=maxcas,
+            maxbch=maxbch,
+            dump_histories=vsm_handoff.histories,
         )
-        if apply_approved_totfact
-        else None
-    )
+        validate_vsm_upstream_clearance(
+            emission_plane_z_cm=vsm_handoff.emission_plane_z_cm,
+            sad_cm=vsm_handoff.sad_cm,
+            accelerator_upstream_z_cm=min(
+                float(machine_config["mlc"]["upstream_z_mm"]),
+                float(machine_config["y_diaphragm"]["upstream_z_mm"]),
+            )
+            / 10.0,
+        )
+        calibration = None
+    else:
+        use_approved_totfact = True if apply_approved_totfact is None else bool(apply_approved_totfact)
+        calibration = (
+            approved_public_model_calibration(
+                machine_config,
+                transport_geometry_contract=CURRENT_GANTRY_GEOMETRY_CONTRACT,
+            )
+            if use_approved_totfact
+            else None
+        )
     prepared_segments = preflight_rectangular_segments(manifest=manifest, case_root=case_root)
 
     geometries = [
@@ -601,10 +648,22 @@ def generate_rectangular_phits_workspace(
         confirmed_non_patient_phantom=confirmed_non_patient_phantom,
     )
     rendered_inputs = []
+    rseed_by_segment: dict[str, int] = {}
     for segment, geometry in zip(prepared_segments, geometries):
         output_3d = segment["_public_expected_output_path"]
         output_parent = PurePosixPath(output_3d).parent
         output_pdd = (output_parent / "deposit-pdd.out").as_posix()
+        segment_rseed = (
+            derive_vsm_rseed(
+                segment_id=str(segment["_public_sanitized_segment_id"]),
+                manifest_sha256=vsm_handoff.manifest_sha256,
+                dump_seed=vsm_handoff.dump_seed,
+            )
+            if vsm_handoff is not None
+            else None
+        )
+        if segment_rseed is not None:
+            rseed_by_segment[str(segment["_public_sanitized_segment_id"])] = segment_rseed
         rendered_inputs.append(
             (
                 segment,
@@ -626,17 +685,51 @@ def generate_rectangular_phits_workspace(
                         if effective_calculation_config.source == "user_supplied"
                         else None
                     ),
+                    vsm_source=vsm_handoff,
+                    vsm_rseed=segment_rseed,
                 ),
             )
         )
     for _segment, rendered_text in rendered_inputs:
         require_rendered_3d_mesh(rendered_text, effective_calculation_config)
-    generation_mode = RECTANGULAR_CT_GENERATION_MODE
+    generation_mode = (
+        "rectangular_3dcrt_local_vsm_ct_voxel_phits_inputs"
+        if vsm_handoff is not None
+        else RECTANGULAR_CT_GENERATION_MODE
+    )
     write_ct_rectangular_phits_inputs_atomically(
         case_root=case_root,
         rendered_inputs=rendered_inputs,
         asset_set=asset_set,
+        include_public_spectrum=(vsm_handoff is None),
     )
+    if vsm_handoff is not None:
+        manifest[LOCAL_VSM_SOURCE_METADATA_FIELD] = vsm_handoff.workspace_metadata()
+        manifest[DOSE_CALIBRATION_PROVENANCE_FIELD] = (
+            vsm_handoff.dose_calibration_provenance()
+        )
+        write_json(
+            case_root / VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH,
+            vsm_handoff.manifest,
+            case_root=case_root,
+        )
+    else:
+        manifest[DOSE_CALIBRATION_PROVENANCE_FIELD] = (
+            {
+                "absolute_dose_calibrated": True,
+                "calibration_model": "built_in_public_6mv_v5",
+                "totfact_per_mu": calibration["totfact_per_mu"],
+                "totfact_per_mu_applied": True,
+                "source_model_kind": "built_in_public_6mv",
+            }
+            if calibration is not None
+            else {
+                "absolute_dose_calibrated": False,
+                "normalization_scope": VSM_EXPECTED_NORMALIZATION_SCOPE,
+                "totfact_per_mu_applied": False,
+                "source_model_kind": "built_in_public_6mv_uncalibrated",
+            }
+        )
     if manifest_path is not None:
         persist_rectangular_manifest_paths(
             manifest=manifest,
@@ -656,7 +749,11 @@ def generate_rectangular_phits_workspace(
         "generated_segment_count": len(prepared_segments),
         "geometry_mode": GEOMETRY_MODE_RECTANGULAR_3DCRT,
         "generation_mode": generation_mode,
-        GANTRY_GEOMETRY_CONTRACT_FIELD: CURRENT_GANTRY_GEOMETRY_CONTRACT,
+        GANTRY_GEOMETRY_CONTRACT_FIELD: (
+            LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+            if vsm_handoff is not None
+            else CURRENT_GANTRY_GEOMETRY_CONTRACT
+        ),
         "machine_config_source": machine_config_source,
         "calculation_config": effective_calculation_config.evidence(
             rtdose_preflight=calculation_rtdose_preflight,
@@ -666,14 +763,30 @@ def generate_rectangular_phits_workspace(
             "maxbch": maxbch,
             "omp_threads": omp_threads,
             "omp_directive": f"$OMP = {omp_threads}",
+            **({"rseed_by_segment": rseed_by_segment} if rseed_by_segment else {}),
         },
+        DOSE_CALIBRATION_PROVENANCE_FIELD: manifest[DOSE_CALIBRATION_PROVENANCE_FIELD],
+        **(
+            {LOCAL_VSM_SOURCE_METADATA_FIELD: manifest[LOCAL_VSM_SOURCE_METADATA_FIELD]}
+            if vsm_handoff is not None
+            else {}
+        ),
         "absolute_dose_calibration": (
             calibration
             if calibration is not None
-            else {
-                "status": "not_applied",
-                "totfact_per_mu": None,
-            }
+            else (
+                {
+                    "status": "not_applied",
+                    "totfact_per_mu": None,
+                    "normalization_scope": VSM_EXPECTED_NORMALIZATION_SCOPE,
+                    "phits_source_totfact": vsm_handoff.phits_totfact,
+                }
+                if vsm_handoff is not None
+                else {
+                    "status": "not_applied",
+                    "totfact_per_mu": None,
+                }
+            )
         ),
         "manifest_is_canonical": True,
         "ct_voxel_assets": (
@@ -759,19 +872,32 @@ def prepare_public_3dcrt_workspace(
     geometry_mode: str = GEOMETRY_MODE_RECTANGULAR_3DCRT,
     machine_config_path: Path | None = None,
     calculation_config_path: Path | None = None,
-    apply_approved_totfact: bool = True,
+    apply_approved_totfact: bool | None = None,
     ct_datfiles_root: Path | None = None,
     ct_reference_dicom: Path | None = None,
     confirmed_non_patient_phantom: bool = False,
     maxcas: int = DEFAULT_SEGMENT_MAXCAS,
     maxbch: int = DEFAULT_SEGMENT_MAXBCH,
     omp_threads: int = DEFAULT_SEGMENT_OMP_THREADS,
+    vsm_source_dir: Path | None = None,
+    vsm_manifest_name: str = DEFAULT_VSM_MANIFEST_NAME,
 ) -> dict[str, Any]:
     maxcas = require_positive_integer(maxcas, label="maxcas")
     maxbch = require_positive_integer(maxbch, label="maxbch")
     omp_threads = require_positive_integer(omp_threads, label="omp_threads")
     validate_geometry_mode_args(geometry_mode=geometry_mode, machine_config_path=machine_config_path)
     require_tool_paths(paths, geometry_mode=geometry_mode)
+    vsm_handoff: ValidatedLocalVsmHandoff | None = None
+    if vsm_source_dir is not None:
+        vsm_handoff = validate_local_vsm_handoff(
+            vsm_source_dir,
+            manifest_name=vsm_manifest_name,
+        )
+        validate_vsm_history_budget(
+            maxcas=maxcas,
+            maxbch=maxbch,
+            dump_histories=vsm_handoff.histories,
+        )
     calculation_config = (
         public_default_calculation_config()
         if calculation_config_path is None
@@ -796,11 +922,28 @@ def prepare_public_3dcrt_workspace(
             if machine_config_path is None
             else load_machine_config(machine_config_path)
         )
-        if apply_approved_totfact:
-            approved_public_model_calibration(
-                preflight_machine_config,
-                transport_geometry_contract=CURRENT_GANTRY_GEOMETRY_CONTRACT,
+        if vsm_handoff is not None:
+            if apply_approved_totfact is True:
+                approved_public_model_calibration(
+                    preflight_machine_config,
+                    transport_geometry_contract=LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+                )
+            validate_vsm_upstream_clearance(
+                emission_plane_z_cm=vsm_handoff.emission_plane_z_cm,
+                sad_cm=vsm_handoff.sad_cm,
+                accelerator_upstream_z_cm=min(
+                    float(preflight_machine_config["mlc"]["upstream_z_mm"]),
+                    float(preflight_machine_config["y_diaphragm"]["upstream_z_mm"]),
+                )
+                / 10.0,
             )
+        else:
+            use_approved_totfact = True if apply_approved_totfact is None else bool(apply_approved_totfact)
+            if use_approved_totfact:
+                approved_public_model_calibration(
+                    preflight_machine_config,
+                    transport_geometry_contract=CURRENT_GANTRY_GEOMETRY_CONTRACT,
+                )
 
     clipped_evidence = (
         _clipped_ct2phits_evidence(ct_datfiles_root, ct_reference_dicom)
@@ -845,6 +988,7 @@ def prepare_public_3dcrt_workspace(
             case_id=case_id,
             workflow_mode=workflow_mode,
             expected_output_name=expected_output_name,
+            local_vsm=(vsm_handoff is not None),
         )
         gate_summary = validate_public_strict_3dcrt_gate(manifest)
         libpath_path = write_libpath(
@@ -865,6 +1009,7 @@ def prepare_public_3dcrt_workspace(
             omp_threads=omp_threads,
             calculation_config=calculation_config,
             calculation_rtdose_preflight=calculation_rtdose_preflight,
+            vsm_handoff=vsm_handoff,
         )
     rtplan_summary_path = rtplan_path.name
     workspace_summary_path = "."
@@ -983,6 +1128,16 @@ def build_parser() -> argparse.ArgumentParser:
             "changed research machine config unless it has its own calibration."
         ),
     )
+    parser.add_argument(
+        "--vsm-source-dir",
+        default=None,
+        help="Opt-in local 6 MV FF VSM handoff directory (vsm_source_handoff_v1)",
+    )
+    parser.add_argument(
+        "--vsm-manifest-name",
+        default=DEFAULT_VSM_MANIFEST_NAME,
+        help="Manifest JSON basename inside --vsm-source-dir",
+    )
     return parser
 
 
@@ -1010,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.calculation_config_path
                 else None
             ),
-            apply_approved_totfact=not args.relative_dose_only,
+            apply_approved_totfact=(False if args.relative_dose_only else None),
             ct_datfiles_root=(
                 Path(args.ct_datfiles_root)
                 if args.ct_datfiles_root
@@ -1025,6 +1180,10 @@ def main(argv: list[str] | None = None) -> int:
             maxcas=args.maxcas,
             maxbch=args.maxbch,
             omp_threads=args.omp_threads,
+            vsm_source_dir=(
+                Path(args.vsm_source_dir) if args.vsm_source_dir else None
+            ),
+            vsm_manifest_name=args.vsm_manifest_name,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
