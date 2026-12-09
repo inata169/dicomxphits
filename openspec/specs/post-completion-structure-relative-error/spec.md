@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change define-relative-error-presentation. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Explicit post-completion Structure evaluation
 
 The system SHALL offer Structure relative-error evaluation only in a distinct
@@ -42,39 +44,19 @@ RTDOSE eligibility, or any other downstream authority.
 
 ### Requirement: Authoritative combined dose and error evidence
 
-The evaluator SHALL use only the validated all-active-segments Sumtally
-combined 3D dose and its paired combined statistical-relative-error grid. It
-SHALL bind both grids to terminal Sumtally success, the current workspace,
-canonical manifest, mesh geometry, supported combined-`r.err` semantics (both
-reviewed PHITS 3.37 `phits_3_37_sumtally_isumtally_2_relative_error_v1` with
-`msdl: {\it calculated by \PHITS  3.37}` and legacy read-only PHITS 3.35
-`phits_3_35_sumtally_isumtally_2_relative_error_v1` with
-`msdl: {\it calculated by \PHITS  3.35}`), and immutable file and evidence
-digests. Both files in the combined dose/error pair MUST share the exact same
-PHITS version marker and MUST match the recorded pair semantics; mixed-version
-or unknown-version pairs MUST fail closed. Combined-error parsing and its
-pairing with combined dose SHALL be implemented and verified before the
-evaluator is available.
-
-The required combined-error evidence SHALL come either directly from the
-terminal Sumtally execution summary or from the one exact validated
-`sumtally_relative_error_recovery_summary.json` supplemental receipt defined by
-the accepted recovery contract. Supplemental evidence is eligible only when
-the terminal execution succeeded, direct combined-error evidence is absent,
-and the current official dose/error files independently revalidate against the
-unchanged execution, generation, manifest, geometry, semantic, and digest
-bindings. The evaluator MUST NOT rewrite the terminal summary, scan for
-receipts, or let supplemental evidence affect any other stage authority.
-
-The evaluator MUST NOT use live or per-segment values, `deposit-pdd.out`, a
-historical workspace result, a retained staging file directly, or an
-unverified output as a fallback.
+The evaluator SHALL use only validated all-active-segments Sumtally combined 3D
+dose/error grids bound to terminal success, workspace, manifest, mesh, digests,
+and `phits_3_37_sumtally_isumtally_2_relative_error_v1` (`msdl: {\it calculated
+by \PHITS}` + 1-2 spaces + `3.37` or `3.37[0-9]`) or legacy
+`phits_3_35_sumtally_isumtally_2_relative_error_v1` (`3.35`). Every page and
+both files MUST share one exact raw `msdl:` token; mixed-version or mixed-patch
+pairs MUST fail closed.
 
 #### Scenario: Valid direct PHITS 3.37 combined evidence is available
 
-- **WHEN** current terminal Sumtally evidence directly proves a PHITS 3.37
-  combined dose and error pair (`msdl: {\it calculated by \PHITS  3.37}`),
-  their matching mesh, immutable digests, and
+- **WHEN** current terminal Sumtally evidence directly proves a PHITS `3.37x`
+  combined dose and error pair sharing one identical `3.37` or `3.37[0-9]`
+  `msdl:` marker, their matching mesh, immutable digests, and
   `phits_3_37_sumtally_isumtally_2_relative_error_v1` semantics
 - **THEN** those paired grids are the sole numerical source for evaluation
 
@@ -88,9 +70,9 @@ unverified output as a fallback.
 
 #### Scenario: Combined pair mixes versions or meaning is unproved
 
-- **WHEN** combined dose and error files disagree on PHITS version (`3.35` vs
-  `3.37`) or fail semantics, pairing, terminal success, manifest, geometry, or
-  digest bindings
+- **WHEN** combined dose and error files disagree on PHITS version or patch
+  (`3.35` vs `3.37x`, `3.37` vs `3.371`, `3.370` vs `3.371`) or fail semantics,
+  pairing, terminal success, manifest, geometry, or digest bindings
 - **THEN** evaluation is unavailable without falling back to retained staging,
   PDD, live, per-segment, historical, or unverified data
 
@@ -274,3 +256,20 @@ It SHALL retain the full-series origin for source CT and RTSTRUCT mapping.
   placement origin differ or either is absent
 - **THEN** Structure relative-error evaluation is unavailable without inferring
   a replacement coordinate or tolerance
+
+### Requirement: Supplemental Combined-Error Receipt and Non-Fallback
+
+Required combined-error evidence SHALL come from the terminal Sumtally summary
+or the exact validated `sumtally_relative_error_recovery_summary.json` receipt
+when terminal execution succeeded, direct error is absent, and official files
+revalidate against unchanged bindings. The evaluator MUST NOT rewrite
+summaries, scan receipts, grant stage authority, or fall back to live,
+per-segment, `deposit-pdd.out`, historical, retained-staging, or unverified
+outputs.
+
+#### Scenario: Supplemental receipt validates alongside PHITS 3.37x outputs
+
+- **WHEN** direct combined-error evidence is absent after terminal Sumtally
+  success and the exact supplemental receipt and PHITS `3.37x` pair validate
+- **THEN** evaluation consumes those paired grids read-only without rewriting
+  summaries

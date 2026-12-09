@@ -12,8 +12,8 @@ File names, DICOM ROI names, result values, units, status codes, CSV/JSON keys,
 and original analysis diagnostics remain unchanged. Native file-dialog controls
 follow the operating system language. This setting is not persisted.
 
-`tools/phits_roi_stats.py` reads an explicitly selected, completed PHITS 3.37
-(or legacy PHITS 3.35) T-Deposit xyz/xy `isumtally=2` combined dose and
+`tools/phits_roi_stats.py` reads an explicitly selected, completed PHITS 3.37-series
+(`3.37x`, bounded to `3.37` or `3.37[0-9]`) or legacy PHITS 3.35 T-Deposit xyz/xy `isumtally=2` combined dose and
 `_err.out` pair. It uses
 Python 3.12, NumPy, and the bounded format parser in this checkout's `src/`
 tree. The optional independent GUI is `tools/phits_roi_stats_gui.py`; RT
@@ -166,8 +166,9 @@ exact uncertainty of the ROI mean.
 
 ## Compatibility boundary
 
-The tested formats are synthetic PHITS 3.37 and legacy PHITS 3.35 T-Deposit xyz/xy combined
-`isumtally=2` pairs representing saved legacy and current layouts. The
+The tested formats are synthetic PHITS `3.37x` (`3.37` and `3.37[0-9]` with exact raw-marker pairing) and legacy PHITS 3.35 T-Deposit xyz/xy combined
+`isumtally=2` pairs representing saved legacy and current layouts. Real PHITS
+`3.371` outputs have not yet been empirically verified; verify one synthetic phantom run if switching to `3.371`. The
 script checks the complete pair, roles, pages, geometry, finite nonnegative
 arrays, source weights, sumfactor, manifest digest, successful execution,
 terminal dose digest, and the accepted active-treatment MU normalization

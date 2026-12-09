@@ -284,35 +284,71 @@ PHITS_OUT_VERSION_BANNERS = {
     PHITS_VERSION_335: "3.350",
 }
 _MSDL_PHITS_RE = re.compile(r"msdl:\s*\{\\it calculated by \\PHITS\s+([^}]+)\}")
+_PHITS_337_OUT_BANNER_RE = re.compile(r"3\.37[0-9]")
+_PHITS_337_MSDL_LINE_RE = re.compile(
+    r"(?m)^[ \t]*msdl: \{\\it calculated by \\PHITS {1,2}(3\.37[0-9]?)\}[ \t]*$"
+)
 
 LIVE_PARSER = "phits-3.37-windows-openmp-xyz-xy-variance-v2"
 LIVE_PARSERS = frozenset({LIVE_PARSER, "phits-3.37-windows-openmp-xyz-xy-history-v1"})
 
 
-def parse_phits_out_version(text: str) -> str | None:
+def parse_phits_out_version_token(text: str) -> tuple[str, str] | None:
+    """Return ``(family, raw_token)`` for a single supported ``Version =`` banner."""
     versions = re.findall(r"Version\s*=\s*(\S+)", text)
-    for version, banner in PHITS_OUT_VERSION_BANNERS.items():
-        if versions == [banner]:
-            return version
+    if len(versions) != 1:
+        return None
+    token = versions[0]
+    if _PHITS_337_OUT_BANNER_RE.fullmatch(token):
+        return PHITS_VERSION_337, token
+    if token == PHITS_OUT_VERSION_BANNERS[PHITS_VERSION_335]:
+        return PHITS_VERSION_335, token
     return None
 
 
-def extract_msdl_phits_version(text: str, allowed_versions: frozenset[str]) -> str:
+def parse_phits_out_version(text: str) -> str | None:
+    parsed = parse_phits_out_version_token(text)
+    return None if parsed is None else parsed[0]
+
+
+def extract_msdl_phits_version_token(
+    text: str, allowed_versions: frozenset[str]
+) -> tuple[str, str]:
+    """Return ``(family, raw_token)`` for one bounded ``msdl:`` PHITS version line."""
     require(len(_MSDL_PHITS_RE.findall(text)) == 1, "unsupported-identity")
-    matched = [
-        version
-        for version in allowed_versions
-        if version in PHITS_MSDL_MARKERS and text.count(PHITS_MSDL_MARKERS[version]) == 1
-    ]
+    matched: list[tuple[str, str]] = []
+    if PHITS_VERSION_337 in allowed_versions:
+        raw_337 = _PHITS_337_MSDL_LINE_RE.findall(text)
+        if len(raw_337) == 1:
+            matched.append((PHITS_VERSION_337, raw_337[0]))
+    if (
+        PHITS_VERSION_335 in allowed_versions
+        and text.count(PHITS_MSDL_MARKERS[PHITS_VERSION_335]) == 1
+    ):
+        matched.append((PHITS_VERSION_335, PHITS_VERSION_335))
     require(len(matched) == 1, "unsupported-identity")
     return matched[0]
 
 
-def parse_identity(header, stdout, threads):
+def extract_msdl_phits_version(text: str, allowed_versions: frozenset[str]) -> str:
+    return extract_msdl_phits_version_token(text, allowed_versions)[0]
+
+
+def phits_out_and_msdl_compatible(phits_out_token: str, msdl_token: str) -> bool:
+    """Check whether a ``phits.out`` banner token is compatible with a tally ``msdl:`` token."""
+    if _PHITS_337_OUT_BANNER_RE.fullmatch(phits_out_token):
+        return msdl_token == PHITS_VERSION_337 or msdl_token == phits_out_token
+    if phits_out_token == PHITS_OUT_VERSION_BANNERS[PHITS_VERSION_335]:
+        return msdl_token == PHITS_VERSION_335
+    return False
+
+
+def parse_identity_with_version(header, stdout, threads) -> tuple[str, str]:
+    """Validate PHITS 3.37x OpenMP identity and return ``(parser_id, phits_out_token)``."""
     require(len(header) <= MAX_HEADER_BYTES and len(stdout) <= MAX_HEADER_BYTES, "resource-limit")
     text = header.decode("ascii")
-    versions = re.findall(r"Version\s*=\s*(\S+)", text)
-    require(versions == [PHITS_OUT_VERSION_BANNERS[PHITS_VERSION_337]], "unsupported-identity")
+    parsed = parse_phits_out_version_token(text)
+    require(parsed is not None and parsed[0] == PHITS_VERSION_337, "unsupported-identity")
     workers = re.findall(rb"OpenMP PARALLEL PROCESS\s+(\d+)/\s*(\d+)\s+@ IP\(MPI\)=\s*(\d+)", stdout)
     require(bool(workers), "waiting-identity")
     seen = set()
@@ -322,7 +358,12 @@ def parse_identity(header, stdout, threads):
         require(ordinal not in seen, "unsupported-identity")
         seen.add(ordinal)
     require(len(seen) == threads, "waiting-identity")
-    return LIVE_PARSER
+    return LIVE_PARSER, parsed[1]
+
+
+def parse_identity(header, stdout, threads):
+    parser, _token = parse_identity_with_version(header, stdout, threads)
+    return parser
 
 
 NUMERIC_SCAN_CHARS = 65536
@@ -458,6 +499,7 @@ def _parse_tally_with_version(raw, expected, role, deadline, *, sumtally=False,
     data_marker = "# ( ( data(x,y), x = 1, nx ), y = ny, 1, -1 )\n"
     role_label = "Dose [Gy/source]" if role == "dose" else "Relative Error"
     file_version = None
+    file_raw_token = None
     for index, page in enumerate(pages, 1):
         checkpoint(deadline)
         page_header = re.match(r"#   no\. =\s*(\d+)   iz  =\s*(\d+)   part\. = all\s*\n#   z = \(\s*(" + NUMBER + r")\s+-\s+(" + NUMBER + r")\s+\)\n", page)
@@ -467,11 +509,15 @@ def _parse_tally_with_version(raw, expected, role, deadline, *, sumtally=False,
         # Compare to the actual printed precision, not a physical tolerance.
         require(number(page_header[3]) == float(f"{lo + (index-1)*step:.4e}") and
                 number(page_header[4]) == float(f"{lo + index*step:.4e}"), "slice-mismatch")
-        page_version = extract_msdl_phits_version(page, allowed_versions)
+        page_version, page_raw_token = extract_msdl_phits_version_token(page, allowed_versions)
         if file_version is None:
             file_version = page_version
+            file_raw_token = page_raw_token
         else:
-            require(page_version == file_version, "unsupported-identity")
+            require(
+                page_version == file_version and page_raw_token == file_raw_token,
+                "unsupported-identity",
+            )
         page_identity = re.findall(
             r"(?m)^'no\. =[ \t]*(0|[1-9]\d*),[ \t]+iz =[ \t]*(0|[1-9]\d*)'[ \t]*$",
             page,
@@ -519,13 +565,13 @@ def _parse_tally_with_version(raw, expected, role, deadline, *, sumtally=False,
         require(plot.rstrip().endswith("#" + "-" * 78) or
                 re.search(r"p: ymin\([^\n]+\) ymax\([^\n]+\)\s*\n\s*\Z", plot) is not None)
     checkpoint(deadline)
-    require(file_version is not None, "unsupported-identity")
-    return output, metadata, file_version
+    require(file_version is not None and file_raw_token is not None, "unsupported-identity")
+    return output, metadata, file_version, file_raw_token
 
 
 def parse_tally(raw, expected, role, deadline, *, sumtally=False, live_maxbch=None,
                 live_numeric=False, allowed_versions=None):
-    output, metadata, _file_version = _parse_tally_with_version(
+    output, metadata, _file_version, _file_raw_token = _parse_tally_with_version(
         raw, expected, role, deadline, sumtally=sumtally,
         live_maxbch=live_maxbch, live_numeric=live_numeric,
         allowed_versions=allowed_versions,
@@ -556,7 +602,7 @@ def isocenter_flat_index(mesh):
 
 
 def paired_isocenter_error(dose_raw, error_raw, mesh, maxcas, deadline, *, live_maxbch=None,
-                          live_numeric=False):
+                          live_numeric=False, expected_phits_out_version=None):
     dose, error, _metadata = paired_tally_values(
         dose_raw,
         error_raw,
@@ -565,6 +611,7 @@ def paired_isocenter_error(dose_raw, error_raw, mesh, maxcas, deadline, *, live_
         deadline,
         live_maxbch=live_maxbch,
         live_numeric=live_numeric,
+        expected_phits_out_version=expected_phits_out_version,
     )
     index = isocenter_flat_index(mesh)
     require(dose[index] > 0 and error[index] > 0, "isocenter-unavailable")
@@ -574,27 +621,54 @@ def paired_isocenter_error(dose_raw, error_raw, mesh, maxcas, deadline, *, live_
     return result
 
 
-def paired_tally_values(dose_raw, error_raw, mesh, maxcas, deadline, *, live_maxbch=None,
-                        live_numeric=False, allowed_versions=frozenset({PHITS_VERSION_337})):
-    """Return one completely validated PHITS dose/error grid pair."""
+def paired_tally_values_with_token(dose_raw, error_raw, mesh, maxcas, deadline, *,
+                                   live_maxbch=None, live_numeric=False,
+                                   allowed_versions=frozenset({PHITS_VERSION_337}),
+                                   expected_phits_out_version=None):
+    """Return a validated PHITS dose/error pair together with its version family and raw token."""
 
-    dose, dose_metadata, dose_version = _parse_tally_with_version(
+    dose, dose_metadata, dose_version, dose_raw_token = _parse_tally_with_version(
         dose_raw, mesh, "dose", deadline,
         live_maxbch=live_maxbch, live_numeric=live_numeric,
         allowed_versions=allowed_versions,
     )
-    error, error_metadata, error_version = _parse_tally_with_version(
+    error, error_metadata, error_version, error_raw_token = _parse_tally_with_version(
         error_raw, mesh, "error", deadline,
         live_maxbch=live_maxbch, live_numeric=live_numeric,
         allowed_versions=allowed_versions,
     )
     require(
         dose_version == error_version
+        and dose_raw_token == error_raw_token
         and dose_metadata == error_metadata
         and dose_metadata["maxcas"] == maxcas,
         "pair-mismatch",
     )
+    if expected_phits_out_version is not None:
+        require(
+            phits_out_and_msdl_compatible(expected_phits_out_version, dose_raw_token),
+            "pair-mismatch",
+        )
     checkpoint(deadline)
+    return dose, error, dose_metadata, dose_version, dose_raw_token
+
+
+def paired_tally_values(dose_raw, error_raw, mesh, maxcas, deadline, *, live_maxbch=None,
+                        live_numeric=False, allowed_versions=frozenset({PHITS_VERSION_337}),
+                        expected_phits_out_version=None):
+    """Return one completely validated PHITS dose/error grid pair."""
+
+    dose, error, dose_metadata, _dose_version, _dose_raw_token = paired_tally_values_with_token(
+        dose_raw,
+        error_raw,
+        mesh,
+        maxcas,
+        deadline,
+        live_maxbch=live_maxbch,
+        live_numeric=live_numeric,
+        allowed_versions=allowed_versions,
+        expected_phits_out_version=expected_phits_out_version,
+    )
     return dose, error, dose_metadata
 
 
@@ -602,7 +676,7 @@ def paired_sumtally_values_with_version(dose_raw, error_raw, mesh, deadline, *,
                                         allowed_versions=SUPPORTED_PHITS_VERSIONS):
     """Return one validated PHITS 3.37/3.35 ``isumtally=2`` pair and its version."""
 
-    dose, dose_metadata, dose_version = _parse_tally_with_version(
+    dose, dose_metadata, dose_version, dose_raw_token = _parse_tally_with_version(
         dose_raw,
         mesh,
         "dose",
@@ -610,7 +684,7 @@ def paired_sumtally_values_with_version(dose_raw, error_raw, mesh, deadline, *,
         sumtally=True,
         allowed_versions=allowed_versions,
     )
-    error, error_metadata, error_version = _parse_tally_with_version(
+    error, error_metadata, error_version, error_raw_token = _parse_tally_with_version(
         error_raw,
         mesh,
         "error",
@@ -619,7 +693,9 @@ def paired_sumtally_values_with_version(dose_raw, error_raw, mesh, deadline, *,
         allowed_versions=allowed_versions,
     )
     require(
-        dose_version == error_version and dose_metadata == error_metadata,
+        dose_version == error_version
+        and dose_raw_token == error_raw_token
+        and dose_metadata == error_metadata,
         "pair-mismatch",
     )
     checkpoint(deadline)

@@ -16,9 +16,10 @@ from dicomxphits.phits_observation_format import (
     _MSDL_PHITS_RE,
     assignments,
     extract_msdl_phits_version,
+    extract_msdl_phits_version_token,
     number,
-    paired_tally_values,
-    parse_phits_out_version,
+    paired_tally_values_with_token,
+    parse_phits_out_version_token,
     parse_restart_metadata,
     prepared_contract,
 )
@@ -128,7 +129,8 @@ def _bound_bytes(root, record, guard, maximum_bytes):
     return raw
 
 
-def _validate_depth_tally(raw, prepared, relative, expected_metadata, planned, *, expected_version):
+def _validate_depth_tally(raw, prepared, relative, expected_metadata, planned, *,
+                          expected_version, expected_raw_token=None):
     text = raw.decode("ascii").replace("\r\n", "\n")
     body, separator, restart = text.partition(RESTART_MARKER)
     header, page, data = body.partition("#newpage:\n")
@@ -136,7 +138,11 @@ def _validate_depth_tally(raw, prepared, relative, expected_metadata, planned, *
         raise ValueError("Unsupported retained depth tally format")
     if expected_version == PHITS_VERSION_337:
         try:
-            extract_msdl_phits_version(data, frozenset({PHITS_VERSION_337}))
+            _, depth_raw_token = extract_msdl_phits_version_token(
+                data, frozenset({PHITS_VERSION_337})
+            )
+            if expected_raw_token is not None and depth_raw_token != expected_raw_token:
+                raise ObservationError("unsupported-identity")
         except ObservationError as exc:
             raise ValueError("Retained depth tally does not prove supported PHITS 3.37 identity") from exc
     elif _MSDL_PHITS_RE.search(data):
@@ -343,22 +349,26 @@ def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = 
     maxcas, planned = runtime["maxcas"], runtime["maxbch"]
     log_text = _bound_bytes(root, log, guard, MAX_LOG_BYTES).decode("utf-8", "replace")
     if expected_version == PHITS_VERSION_337:
-        if parse_phits_out_version(log_text) != PHITS_VERSION_337:
+        parsed_log = parse_phits_out_version_token(log_text)
+        if parsed_log is None or parsed_log[0] != PHITS_VERSION_337:
             raise ValueError("PHITS log does not prove supported PHITS 3.37 identity")
+        phits_out_token = parsed_log[1]
     else:
         versions = re.findall(r"Version\s*=\s*(\S+)", log_text)
         if versions and versions != ["3.350"]:
             raise ValueError("PHITS log version conflicts with legacy PHITS 3.35 receipt")
+        phits_out_token = "3.350" if versions else None
     batch_seed = _last_batch_seed(log_text, planned, maxcas)
     if stack_overflow:
         failure_evidence = {"route": "recorded_stack_overflow", "phase": "unavailable"}
     else:
         failure_evidence = _validate_terminal_record(root, primary, result, retained, log, log_text, runtime, guard)
-    _, _, metadata = paired_tally_values(
+    _, _, metadata, _pair_version, primary_raw_token = paired_tally_values_with_token(
         _bound_bytes(root, retained_outputs[primary_relative], guard, MAX_TALLY_BYTES),
         _bound_bytes(root, retained_outputs[error_relative], guard, MAX_TALLY_BYTES),
         mesh, maxcas, time.monotonic() + 60, live_maxbch=planned, live_numeric=True,
         allowed_versions=frozenset({expected_version}),
+        expected_phits_out_version=phits_out_token,
     )
     saved = metadata["resc3"]
     if metadata["istdev"] != 1 or saved <= 0 or saved != planned - 1 or metadata["bitrseed"] != batch_seed:
@@ -374,7 +384,8 @@ def inspect_snapshot(root: Path, staging: str, guard, *, legacy_receipt: bool = 
             raise ValueError("Additional tally has no unambiguous prepared input")
         _validate_depth_tally(_bound_bytes(root, retained_outputs[relative], guard, MAX_TALLY_BYTES),
                               prepared[0], relative, metadata, planned,
-                              expected_version=expected_version)
+                              expected_version=expected_version,
+                              expected_raw_token=primary_raw_token)
     primary_path = _path(root, retained_outputs[primary_relative]["path"], guard)
     mesh_binding = segment_tally_geometry_binding([primary_path])
     validate_calculation_tally_geometry_binding(manifest, mesh_binding)
