@@ -19,9 +19,58 @@ WORLD_SURFACE_ID = 9000
 BASE_TRANSPORT_CELL_ID = 3001
 OUTSIDE_WORLD_CELL_ID = 9999
 CELL_GEOMETRY_TOKENS_PER_LINE = 12
+ACCELERATOR_CONTAINER_RADIUS_CM = 80.0
+ACCELERATOR_SPHERE_RADIUS_CM = 150.0
 PUBLIC_SOURCE_CONE_PHITS_EXPRESSION = (
     "atan(sqrt(20**2+20**2)/2.0/100.0)*180.0/pi"
 )
+
+
+def validate_accelerator_container_containment(
+    geometry: Mapping[str, Any],
+    *,
+    cylinder_radius_cm: float = ACCELERATOR_CONTAINER_RADIUS_CM,
+    sphere_radius_cm: float = ACCELERATOR_SPHERE_RADIUS_CM,
+) -> dict[str, Any]:
+    """Verify every rendered jaw and MLC shielding box fits inside container surfaces."""
+    validated = _validate_geometry(geometry)
+    shield_surfaces = [*_jaw_surfaces(validated), *_mlc_surfaces(validated)]
+    max_r_xy = 0.0
+    max_r_xyz = 0.0
+    for surface in shield_surfaces:
+        parts = surface.body.split()
+        if len(parts) != 7 or parts[0] != "rpp":
+            raise RectangularPhitsRendererError(
+                f"unexpected shielding surface definition {surface.surface_id}: {surface.body}"
+            )
+        x0, x1, y0, y1, z0, z1 = (float(token) for token in parts[1:])
+        for x in (x0, x1):
+            for y in (y0, y1):
+                r_xy = math.hypot(x, y)
+                if not math.isfinite(r_xy) or r_xy >= cylinder_radius_cm:
+                    raise RectangularPhitsRendererError(
+                        f"shielding surface {surface.surface_id} corner r_xy={r_xy:.4f} cm "
+                        f"reaches or exceeds container cylinder {cylinder_radius_cm:.1f} cm"
+                    )
+                if r_xy > max_r_xy:
+                    max_r_xy = r_xy
+                for z in (z0, z1):
+                    r_xyz = math.sqrt(x * x + y * y + z * z)
+                    if not math.isfinite(r_xyz) or r_xyz >= sphere_radius_cm:
+                        raise RectangularPhitsRendererError(
+                            f"shielding surface {surface.surface_id} corner r_xyz={r_xyz:.4f} cm "
+                            f"reaches or exceeds container sphere {sphere_radius_cm:.1f} cm"
+                        )
+                    if r_xyz > max_r_xyz:
+                        max_r_xyz = r_xyz
+    return {
+        "status": "passed",
+        "cylinder_radius_cm": cylinder_radius_cm,
+        "sphere_radius_cm": sphere_radius_cm,
+        "max_r_xy_cm": round(max_r_xy, 4),
+        "max_r_xyz_cm": round(max_r_xyz, 4),
+        "checked_surfaces": len(shield_surfaces),
+    }
 
 
 class RectangularPhitsRendererError(ValueError):

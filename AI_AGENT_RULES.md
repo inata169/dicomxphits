@@ -11,9 +11,12 @@ record the evidence, and ask a human.
 - `dicomxphits` is education and research software.
 - The v1 public workflow is fixed-field 3D-CRT. Do not add IMRT, dynamic MLC,
   or VMAT support without a separately approved public-scope decision.
-- Preserve the exact existing field-size guard and the documented centered
-  `20 x 20 cm2` effective-aperture boundary. Do not widen, clip, recenter, or
-  add tolerances to it.
+- Preserve the exact-decimal aperture policies without tolerance, rounding,
+  clipping, or recentering: keep the built-in public 6 MV model strictly
+  locked at `20 x 20 cm2` (`[-100.000, +100.000] mm`), and authorize the
+  `40 x 40 cm2` (`[-200.000, +200.000] mm`) boundary only for the
+  code-verified local VSM (`vsm_source_handoff_v1` >= `40.0 cm`) + 40 cm
+  geometry + VSM transport combination (remaining uncalibrated `RELATIVE` only).
 - Do not weaken fail-closed behavior, including rejection of a stale public
   dose factor after machine-model changes.
 - Do not claim clinical commissioning, clinical validity, patient QA, vendor

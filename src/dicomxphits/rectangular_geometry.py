@@ -6,37 +6,62 @@ from decimal import Decimal
 from typing import Any, Mapping
 
 from dicomxphits.machine_config import MachineConfigError, validate_machine_config
+from dicomxphits.public_aperture_guard import (
+    BUILT_IN_PUBLIC_20CM,
+    PUBLIC_APERTURE_LIMIT_MM,
+    PUBLIC_APERTURE_MAX_WIDTH_MM,
+    AperturePolicy,
+    validate_effective_aperture_bounds,
+)
 
 
 GEOMETRY_MODE = "rectangular_3dcrt"
 ACCEPTED_DELIVERY_TYPE = "3dcrt_static"
 MLC_STATES = {"present", "fully_open_mlc", "no_mlc"}
-PUBLIC_APERTURE_LIMIT_MM = Decimal("100.000")
-PUBLIC_APERTURE_MAX_WIDTH_MM = Decimal("200.000")
 
 
 class RectangularGeometryError(ValueError):
     """Raised when a manifest segment cannot become rectangular geometry."""
 
 
-def build_intermediate_geometry(segment: Mapping[str, Any], machine_config: Mapping[str, Any]) -> dict[str, Any]:
+def build_intermediate_geometry(
+    segment: Mapping[str, Any],
+    machine_config: Mapping[str, Any],
+    *,
+    aperture_policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
+) -> dict[str, Any]:
     segment_copy = copy.deepcopy(dict(segment))
     try:
         config = validate_machine_config(machine_config)
     except MachineConfigError as exc:
         raise RectangularGeometryError(f"invalid machine config: {exc}") from exc
 
-    validate_rectangular_segment_contract(segment_copy, config)
+    validate_rectangular_segment_contract(
+        segment_copy, config, aperture_policy=aperture_policy
+    )
     return _intermediate_from_validated(segment_copy, config)
 
 
 def build_intermediate_geometries(
-    segments: list[Mapping[str, Any]], machine_config: Mapping[str, Any]
+    segments: list[Mapping[str, Any]],
+    machine_config: Mapping[str, Any],
+    *,
+    aperture_policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
 ) -> list[dict[str, Any]]:
-    return [build_intermediate_geometry(segment, machine_config) for segment in segments]
+    return [
+        build_intermediate_geometry(
+            segment, machine_config, aperture_policy=aperture_policy
+        )
+        for segment in segments
+    ]
 
 
-def validate_rectangular_segment_contract(segment: Mapping[str, Any], machine_config: Mapping[str, Any]) -> None:
+def validate_rectangular_segment_contract(
+    segment: Mapping[str, Any],
+    machine_config: Mapping[str, Any],
+    *,
+    aperture_policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
+) -> None:
     if not isinstance(segment, Mapping):
         raise RectangularGeometryError("manifest segment must be an object")
     config = validate_machine_config(machine_config)
@@ -50,7 +75,9 @@ def validate_rectangular_segment_contract(segment: Mapping[str, Any], machine_co
     _validate_static_contract(segment)
     _validate_jaws(segment.get("resolved_jaw_positions_mm"))
     _validate_mlc(segment, int(config["mlc"]["leaf_pair_count"]))
-    _validate_public_effective_aperture(segment, config)
+    _validate_public_effective_aperture(
+        segment, config, aperture_policy=aperture_policy
+    )
     _fluence_weight(segment)
 
 
@@ -141,6 +168,8 @@ def _decimal_number(value: Any, label: str) -> Decimal:
 def _validate_public_effective_aperture(
     segment: Mapping[str, Any],
     config: Mapping[str, Any],
+    *,
+    aperture_policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
 ) -> None:
     jaws = segment["resolved_jaw_positions_mm"]
     jaw_x_min = _decimal_number(jaws["x1"], "jaw_positions_mm.x1")
@@ -181,23 +210,12 @@ def _validate_public_effective_aperture(
             max(row[3] for row in rectangles),
         )
 
-    for axis, low, high in (
-        ("X", bounds[0], bounds[1]),
-        ("Y", bounds[2], bounds[3]),
-    ):
-        if low < -PUBLIC_APERTURE_LIMIT_MM:
-            raise RectangularGeometryError(
-                f"public aperture scope: {axis} minimum {low} mm is below -100.000 mm"
-            )
-        if high > PUBLIC_APERTURE_LIMIT_MM:
-            raise RectangularGeometryError(
-                f"public aperture scope: {axis} maximum {high} mm exceeds +100.000 mm"
-            )
-        width = high - low
-        if width > PUBLIC_APERTURE_MAX_WIDTH_MM:
-            raise RectangularGeometryError(
-                f"public aperture scope: {axis} width {width} mm exceeds 200.000 mm"
-            )
+    validate_effective_aperture_bounds(
+        bounds,
+        policy=aperture_policy,
+        error_prefix="public aperture scope: ",
+        error_type=RectangularGeometryError,
+    )
 
 
 def _fluence_weight(segment: Mapping[str, Any]) -> dict[str, Any]:

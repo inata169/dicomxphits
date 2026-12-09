@@ -16,6 +16,7 @@ import pytest
 from dicomxphits.gantry_geometry import (
     CURRENT_GANTRY_GEOMETRY_CONTRACT,
     GANTRY_GEOMETRY_CONTRACT_FIELD,
+    LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT,
     LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
     GantryGeometryContractError,
     apply_iec_gantry_target_origin_transform,
@@ -318,8 +319,14 @@ def test_builtin_public_6mv_immutability_and_20cm_aperture_preserved(
     assert "totfact = 8.7608E+11" in inp_default
     assert "emin(12) = 0.7" in inp_default
 
-    # 20 x 20 cm2 effective aperture guard still blocks > 20 cm for local VSM too.
-    vsm_dir, _ = _write_vsm_handoff_dir(tmp_path / "vsm_handoff", n_records=20)
+    # 20 x 20 cm2 effective aperture guard blocks > 20 cm for built-in 6 MV and < 40 cm VSM.
+    def _cap_20cm(m: dict) -> None:
+        m["validation_scope"]["input_generation_supported_max_field_cm"] = 20.0
+        m["integrity"]["manifest_sha256"] = canonical_vsm_manifest_sha256(m)
+
+    vsm_dir, _ = _write_vsm_handoff_dir(
+        tmp_path / "vsm_handoff", n_records=20, manifest_mutator=_cap_20cm
+    )
     _install_two_segment_manifest(monkeypatch, field_half_mm=150.0)  # 30 cm > 20 cm
     ws_wide = tmp_path / "ws_wide"
     with pytest.raises(ValueError, match="public aperture scope"):
@@ -546,7 +553,7 @@ def test_non_recycling_rseed_cutoffs_and_stale_totfact_rejection(
     assert (ws_ok / VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH).is_file()
     assert not (ws_ok / "vsm_source.dmp").exists()
     gen = summary["phits_generation"]
-    assert gen[GANTRY_GEOMETRY_CONTRACT_FIELD] == LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+    assert gen[GANTRY_GEOMETRY_CONTRACT_FIELD] == LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT
     assert gen["dose_calibration"]["absolute_dose_calibrated"] is False
     assert gen["dose_calibration"]["totfact_per_mu_applied"] is False
     inp_text = (ws_ok / "segments/seg_b0001_s0000/phits.inp").read_text(encoding="utf-8")

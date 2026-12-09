@@ -97,9 +97,23 @@ machine-config argument, private `scripts/` imports, vendor/facility inputs, or
 the original IAEA files.
 
 `--calculation-config-path` is optional. Omit it for the byte-compatible legacy
-3D tally. A supplied file is validated before workspace mutation and is bound
+3D tally (`30.3 x 30.3 cm2`). A supplied file is validated before workspace mutation and is bound
 to every active segment; it does not change the PDD tally. Actual segment and
 Sumtally output mesh geometry remains authoritative for Sumtally and RTDOSE.
+
+`--vsm-source-dir` (with optional `--vsm-manifest-name`) opts into a locally
+generated `vsm_source_handoff_v1` particle source (`s-type = 17`, `trcl = 4`,
+`no_recycling`) instead of the built-in `s-type = 5` model. While the built-in
+public 6 MV model remains locked to `20 x 20 cm2` (`[-100.000, +100.000] mm`),
+a verified `40.0 cm`-capable local VSM combination authorizes exact-decimal
+fixed-field apertures up to `40 x 40 cm2` (`[-200.000, +200.000] mm`, retaining
+`leaf_depth_mm = 200.0 mm` as a documented research approximation). Local VSM
+workspaces remain uncalibrated (`RELATIVE` Sumtally only; `DoseUnits = GY`
+RTDOSE conversion and stale `8.7608E+11` factors fail closed), preserve
+`validation_scope.unverified_boundaries` (including unverified `> 30 x 30 cm2`
+measured dose, off-axis `r > 5 cm`, real Agility MLC, and non-clinical status),
+and emit `tally_coverage_advisory` in `phits_generation_summary.json` without
+mutating the default `30.3 x 30.3 cm2` tally when active apertures exceed it.
 
 Run the generated active segments explicitly before Sumtally:
 

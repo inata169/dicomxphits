@@ -14,10 +14,20 @@ CURRENT_GANTRY_GEOMETRY_CONTRACT = (
 LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT = (
     "dicomxphits_local_vsm_iec_gantry_mlcx_collimator_ct_accelerator_geometry_v1"
 )
+LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT = (
+    "dicomxphits_local_vsm_40cm_iec_gantry_mlcx_collimator_ct_accelerator_geometry_v1"
+)
+LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS = frozenset(
+    {
+        LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+        LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT,
+    }
+)
 REUSABLE_GANTRY_GEOMETRY_CONTRACTS = frozenset(
     {
         CURRENT_GANTRY_GEOMETRY_CONTRACT,
         LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+        LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT,
     }
 )
 
@@ -36,14 +46,28 @@ def bind_current_gantry_geometry_contract(manifest: dict[str, Any]) -> None:
     manifest[GANTRY_GEOMETRY_CONTRACT_FIELD] = CURRENT_GANTRY_GEOMETRY_CONTRACT
 
 
-def bind_local_vsm_gantry_geometry_contract(manifest: dict[str, Any]) -> None:
+def bind_local_vsm_gantry_geometry_contract(
+    manifest: dict[str, Any],
+    *,
+    contract: str = LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+) -> None:
+    if contract not in LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS:
+        raise GantryGeometryContractError(
+            f"unsupported local VSM gantry geometry contract: {contract!r}"
+        )
     existing = manifest.get(GANTRY_GEOMETRY_CONTRACT_FIELD)
-    if existing not in {None, LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT}:
+    if existing not in {None, contract}:
         raise GantryGeometryContractError(
             "segment manifest has an unsupported gantry geometry contract; "
             "prepare a new workspace"
         )
-    manifest[GANTRY_GEOMETRY_CONTRACT_FIELD] = LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+    manifest[GANTRY_GEOMETRY_CONTRACT_FIELD] = contract
+
+
+def bind_local_vsm_40cm_gantry_geometry_contract(manifest: dict[str, Any]) -> None:
+    bind_local_vsm_gantry_geometry_contract(
+        manifest, contract=LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT
+    )
 
 
 def require_reusable_gantry_geometry_contract(

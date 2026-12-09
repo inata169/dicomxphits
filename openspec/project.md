@@ -40,8 +40,13 @@ certification software.
 
 ## Public Scope and Safety
 
-- The public v1 workflow is fixed-field 3D-CRT within its documented effective
-  aperture boundary.
+- The public v1 workflow is fixed-field 3D-CRT under an exact-decimal two-tier
+  aperture boundary: the built-in public 6 MV model (`s-type = 5`, `v5`) stays
+  strictly locked at `20 x 20 cm2` (`[-100.000, +100.000] mm`), while an
+  opt-in, code-verified local 6 MV FF VSM (`vsm_source_handoff_v1` >= `40.0 cm`)
+  plus 40 cm local-VSM geometry and VSM transport constraints authorizes up to
+  `40 x 40 cm2` (`[-200.000, +200.000] mm`) in `RELATIVE` mode (`GY` RTDOSE
+  blocked until separate model calibration).
 - Existing DICOM coordinate, geometry, unit, dose, MU, normalization, and
   physics contracts must not be changed by inference.
 - Real patient DICOM, official PHITS or RT-PHITS distributions, facility data,

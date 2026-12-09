@@ -275,28 +275,29 @@ path.
 
 ## v1.1.x Supported Scope
 
-For v1.1.x, dicomxphits supports fixed-field 3D-CRT up to the centered
-`20 × 20 cm²` effective-aperture boundary for education and research. After
-DICOM Control Point inheritance is resolved, the jaw and MLC common effective
-aperture at every Control Point must remain inside the closed collimator-local
-isocenter-plane box from `-100.000 mm` to `+100.000 mm` on both X and Y. Each
-effective width must also be no greater than `200.000 mm`.
+For v1.1.x, dicomxphits supports fixed-field 3D-CRT under an exact-decimal,
+code-enforced two-tier effective-aperture contract for education and research.
+After DICOM Control Point inheritance is resolved, the jaw and MLC common
+effective aperture at every Control Point must remain inside the authorized
+collimator-local isocenter-plane box without tolerance, rounding, clipping, or
+recentering:
+
+| Source / Geometry Tier | Authorized Effective Aperture Box (Exact Decimal) | Transport / Calibration Boundary |
+| --- | --- | --- |
+| Built-in public 6 MV (`s-type = 5`, `v5`) | `[-100.000, +100.000] mm` (`20 × 20 cm²`, max axis width `200.000 mm`, immutable) | `0.7 MeV` cutoffs; optional approved `8.7608E+11` (`v5` only) |
+| Opt-in local 6 MV FF VSM (`--vsm-source-dir`, `vsm_source_handoff_v1` >= `40.0 cm`, 40 cm local-VSM contract) | `[-200.000, +200.000] mm` (`40 × 40 cm²`, max axis width `400.000 mm`) | VSM cutoffs (`0.01/0.189/0.189/0.01 MeV`), `no_recycling`; **`RELATIVE` only (`GY` RTDOSE blocked)**; `leaf_depth_mm = 200.0 mm` research approximation; measured dose `> 30 × 30 cm²`, off-axis `r > 5 cm`, real Agility MLC, and clinical use remain unverified/unauthorized |
+
+For plans larger than the legacy default `30.3 × 30.3 cm²` 3D dose tally,
+preparation preserves that legacy tally unchanged and records a structured
+`tally_coverage_advisory` directing callers to `--calculation-config-path` when
+full-field 3D tally coverage is required.
 
 Only coplanar plans are supported (`コプラナーのみ対応`): the patient
 support/couch angle must be zero. The public v1 runtime rejects nonzero couch
 angles.
 
-A centered `20 × 20 cm²` aperture is therefore the largest square at the
-boundary. A narrower offset aperture is eligible only when every effective
-point remains inside the same box. The workflow rejects overruns rather than
-clipping, recentering, or expanding the source cone.
-
 The v1 scope is fixed-field 3D-CRT only. IMRT, dynamic MLC delivery, and VMAT
 are outside the supported scope.
-
-This narrow initial boundary was selected for a maintainable education and
-research workflow with Monte Carlo computational cost in mind. It is not based
-on an estimate of clinical field-frequency distribution.
 
 ### Tested DICOM Environment
 

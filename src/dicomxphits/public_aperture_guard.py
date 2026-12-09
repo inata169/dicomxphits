@@ -1,14 +1,141 @@
-"""Exact-decimal guard for the centered 20 x 20 cm2 public v1.0.x aperture."""
+"""Exact-decimal aperture policies for built-in 20 x 20 cm2 and opt-in local VSM 40 x 40 cm2."""
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
+
+from dicomxphits.gantry_geometry import (
+    CURRENT_GANTRY_GEOMETRY_CONTRACT,
+    LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT,
+)
 
 
 PUBLIC_APERTURE_DECISION_FIELD = "public_effective_aperture_decision"
 PUBLIC_APERTURE_LIMIT_MM = Decimal("100.000")
 PUBLIC_APERTURE_MAX_WIDTH_MM = Decimal("200.000")
+LOCAL_VSM_40CM_LIMIT_MM = Decimal("200.000")
+LOCAL_VSM_40CM_MAX_WIDTH_MM = Decimal("400.000")
+
+
+@dataclass(frozen=True)
+class AperturePolicy:
+    """Immutable exact-decimal effective-aperture policy resolved in code."""
+
+    policy_id: str
+    half_limit_mm: Decimal
+    max_width_mm: Decimal
+    source_model_class: str
+    geometry_contract: str
+
+    def support_box_mm(self) -> dict[str, str]:
+        limit_str = format(self.half_limit_mm, "f")
+        neg_limit_str = format(-self.half_limit_mm, "f")
+        return {
+            "x_min": neg_limit_str,
+            "x_max": limit_str,
+            "y_min": neg_limit_str,
+            "y_max": limit_str,
+        }
+
+    def as_metadata(self, *, unverified_boundaries: Iterable[str] = ()) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "policy_id": self.policy_id,
+            "source_model_class": self.source_model_class,
+            "geometry_contract": self.geometry_contract,
+            "support_box_mm": self.support_box_mm(),
+            "max_axis_width_mm": format(self.max_width_mm, "f"),
+        }
+        items = [str(item) for item in unverified_boundaries if str(item)]
+        if items:
+            payload["unverified_boundaries"] = items
+        return payload
+
+
+BUILT_IN_PUBLIC_20CM = AperturePolicy(
+    policy_id="built_in_public_20cm",
+    half_limit_mm=PUBLIC_APERTURE_LIMIT_MM,
+    max_width_mm=PUBLIC_APERTURE_MAX_WIDTH_MM,
+    source_model_class="built_in_public_6mv",
+    geometry_contract=CURRENT_GANTRY_GEOMETRY_CONTRACT,
+)
+LOCAL_VSM_40CM = AperturePolicy(
+    policy_id="local_vsm_40cm",
+    half_limit_mm=LOCAL_VSM_40CM_LIMIT_MM,
+    max_width_mm=LOCAL_VSM_40CM_MAX_WIDTH_MM,
+    source_model_class="local_vsm_6mv_ff",
+    geometry_contract=LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT,
+)
+
+
+def resolve_effective_aperture_policy(
+    *,
+    geometry_mode: str = "rectangular_3dcrt",
+    vsm_handoff: Any = None,
+    machine_config: Mapping[str, Any] | None = None,
+) -> AperturePolicy:
+    """Resolve the authoritative aperture policy without honoring self-claims."""
+    if vsm_handoff is None:
+        return BUILT_IN_PUBLIC_20CM
+
+    from dicomxphits.local_vsm_source import ValidatedLocalVsmHandoff
+
+    if not isinstance(vsm_handoff, ValidatedLocalVsmHandoff):
+        raise ValueError(
+            "vsm_handoff must be a code-validated ValidatedLocalVsmHandoff instance"
+        )
+    if geometry_mode != "rectangular_3dcrt":
+        return BUILT_IN_PUBLIC_20CM
+    if machine_config is not None:
+        sad_mm = machine_config.get("sad_mm")
+        coord = machine_config.get("coordinate_system")
+        if (
+            isinstance(sad_mm, bool)
+            or not isinstance(sad_mm, (int, float))
+            or not math.isclose(float(sad_mm), 1000.0, rel_tol=0.0, abs_tol=1.0e-6)
+            or not isinstance(coord, Mapping)
+            or coord.get("origin") != "isocenter"
+            or coord.get("z_axis") != "beam"
+            or coord.get("z_positive") != "downstream"
+        ):
+            return BUILT_IN_PUBLIC_20CM
+    if vsm_handoff.supports_40cm_aperture:
+        return LOCAL_VSM_40CM
+    return BUILT_IN_PUBLIC_20CM
+
+
+def validate_effective_aperture_bounds(
+    bounds: tuple[Decimal, Decimal, Decimal, Decimal],
+    *,
+    policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
+    axis_labels: tuple[str, str] = ("X", "Y"),
+    error_prefix: str = "",
+    error_type: type[Exception] = ValueError,
+) -> None:
+    """Enforce exact-decimal effective aperture bounds without tolerance or clipping."""
+    neg_limit_str = format(-policy.half_limit_mm, "f")
+    pos_limit_str = format(policy.half_limit_mm, "f")
+    max_width_str = format(policy.max_width_mm, "f")
+    pairs = (
+        (axis_labels[0], bounds[0], bounds[1]),
+        (axis_labels[1], bounds[2], bounds[3]),
+    )
+    for axis, low, high in pairs:
+        if low < -policy.half_limit_mm:
+            raise error_type(
+                f"{error_prefix}{axis} minimum {low} mm is below {neg_limit_str} mm"
+            )
+        if high > policy.half_limit_mm:
+            raise error_type(
+                f"{error_prefix}{axis} maximum {high} mm exceeds +{pos_limit_str} mm"
+            )
+        width = high - low
+        if width > policy.max_width_mm:
+            raise error_type(
+                f"{error_prefix}{axis} width {width} mm exceeds {max_width_str} mm"
+            )
 
 
 def _decimal(value: Any, *, label: str) -> Decimal:
@@ -153,6 +280,9 @@ def _effective_bounds(state: dict[str, Any]) -> dict[str, Decimal]:
 
 def require_v1_effective_apertures(
     beam_states: Iterable[tuple[int | None, list[dict[str, Any]]]],
+    *,
+    policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
+    unverified_boundaries: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     control_points: list[dict[str, Any]] = []
     for beam_number, states in beam_states:
@@ -165,25 +295,12 @@ def require_v1_effective_apertures(
                 bounds = _effective_bounds(state)
             except ValueError as exc:
                 raise ValueError(f"beam={beam_number} control_point={cp_label}: {exc}") from exc
-            for axis in ("x", "y"):
-                low = bounds[f"{axis}_min"]
-                high = bounds[f"{axis}_max"]
-                width = high - low
-                if low < -PUBLIC_APERTURE_LIMIT_MM:
-                    raise ValueError(
-                        f"beam={beam_number} control_point={cp_label}: "
-                        f"{axis.upper()} minimum {low} mm is below -100.000 mm"
-                    )
-                if high > PUBLIC_APERTURE_LIMIT_MM:
-                    raise ValueError(
-                        f"beam={beam_number} control_point={cp_label}: "
-                        f"{axis.upper()} maximum {high} mm exceeds +100.000 mm"
-                    )
-                if width > PUBLIC_APERTURE_MAX_WIDTH_MM:
-                    raise ValueError(
-                        f"beam={beam_number} control_point={cp_label}: "
-                        f"{axis.upper()} width {width} mm exceeds 200.000 mm"
-                    )
+            validate_effective_aperture_bounds(
+                (bounds["x_min"], bounds["x_max"], bounds["y_min"], bounds["y_max"]),
+                policy=policy,
+                error_prefix=f"beam={beam_number} control_point={cp_label}: ",
+                error_type=ValueError,
+            )
             control_points.append(
                 {
                     "beam_number": beam_number,
@@ -196,16 +313,15 @@ def require_v1_effective_apertures(
             )
     if not control_points:
         raise ValueError("public effective-aperture evaluation requires at least one Control Point")
-    return {
+    decision: dict[str, Any] = {
         "status": "accepted",
+        "policy_id": policy.policy_id,
+        "geometry_contract": policy.geometry_contract,
         "comparison_semantics": "exact-decimal-no-tolerance-no-rounding",
-        # Public v1.0.x centered 20 x 20 cm2 support boundary.
-        "support_box_mm": {
-            "x_min": "-100.000",
-            "x_max": "100.000",
-            "y_min": "-100.000",
-            "y_max": "100.000",
-        },
-        "max_axis_width_mm": "200.000",
+        "support_box_mm": policy.support_box_mm(),
+        "max_axis_width_mm": format(policy.max_width_mm, "f"),
         "control_points": control_points,
     }
+    if unverified_boundaries is not None:
+        decision["unverified_boundaries"] = [str(item) for item in unverified_boundaries if str(item)]
+    return decision

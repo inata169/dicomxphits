@@ -42,8 +42,9 @@ patient-coordinate output**. The same path remains recorded in
 | Operating system | Windows host |
 | Python | 3.12 only; 3.11 and earlier and 3.13 and later are unsupported |
 | Delivery type | Fixed-field 3D-CRT |
-| Aperture boundary | X and Y within -100 to +100 mm in collimator coordinates; width no greater than 200 mm |
-| Largest centered square field | 20 × 20 cm² |
+| Aperture boundary (built-in 6 MV default) | X and Y within -100.000 to +100.000 mm in collimator coordinates; width no greater than 200.000 mm (`20 × 20 cm²`, immutable) |
+| Aperture boundary (CLI opt-in local VSM `40 cm`) | X and Y within -200.000 to +200.000 mm (`40 × 40 cm²`) only with validated `vsm_source_handoff_v1` >= `40.0 cm`; `RELATIVE` dose only (`GY` RTDOSE blocked and shown as `Blocked (RELATIVE)` in GUI existing-case inspection) |
+| Largest centered square field | `20 × 20 cm²` (built-in public 6 MV) / `40 × 40 cm²` (opt-in local VSM) |
 | Input | Non-patient phantom CT DICOM and RT Plan |
 | Not supported | Patient data, IMRT, dynamic MLC, VMAT, clinical commissioning, or patient QA |
 

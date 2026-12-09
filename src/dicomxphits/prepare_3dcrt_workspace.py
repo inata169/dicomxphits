@@ -31,6 +31,7 @@ from dicomxphits.machine_config import (
 from dicomxphits.gantry_geometry import (
     CURRENT_GANTRY_GEOMETRY_CONTRACT,
     GANTRY_GEOMETRY_CONTRACT_FIELD,
+    LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT,
     LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
     bind_current_gantry_geometry_contract,
     bind_local_vsm_gantry_geometry_contract,
@@ -56,14 +57,18 @@ from dicomxphits.public_dose_contract import (
     approved_public_model_calibration,
 )
 from dicomxphits.public_aperture_guard import (
+    BUILT_IN_PUBLIC_20CM,
     PUBLIC_APERTURE_DECISION_FIELD,
+    AperturePolicy,
     require_v1_effective_apertures,
+    resolve_effective_aperture_policy,
 )
 from dicomxphits.public_beam_model import (
     PUBLIC_BEAM_MODEL_EVIDENCE_FIELD,
     validate_public_beam_model,
 )
 from dicomxphits.rectangular_geometry import build_intermediate_geometry
+from dicomxphits.rectangular_phits_renderer import validate_accelerator_container_containment
 from dicomxphits.public_spectrum import PUBLIC_SPECTRUM_NAME, PUBLIC_SPECTRUM_TEXT
 from dicomxphits.rtplan_state import beam_number, carried_control_point_states
 from dicomxphits.safe_output import WorkspaceOutputGuard
@@ -361,6 +366,8 @@ def export_segment_manifest(
     workflow_mode: str,
     expected_output_name: str,
     local_vsm: bool = False,
+    aperture_policy: AperturePolicy = BUILT_IN_PUBLIC_20CM,
+    unverified_boundaries: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], Path]:
     ds = load_rtplan(rtplan_path)
     resolved_case_id = case_id or str(dcm_get(ds, "RTPlanLabel", "") or rtplan_path.stem)
@@ -386,14 +393,22 @@ def export_segment_manifest(
         ds,
         included_beam_numbers=included_beam_numbers,
     )
+    effective_policy = aperture_policy if local_vsm else BUILT_IN_PUBLIC_20CM
     manifest[PUBLIC_APERTURE_DECISION_FIELD] = require_v1_effective_apertures(
         [
             (beam_number(beam), carried_control_point_states(beam))
             for beam in dcm_get(ds, "BeamSequence", []) or []
-        ]
+        ],
+        policy=effective_policy,
+        unverified_boundaries=unverified_boundaries if local_vsm else None,
     )
     if local_vsm:
-        bind_local_vsm_gantry_geometry_contract(manifest)
+        contract = (
+            LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT
+            if effective_policy.policy_id == "local_vsm_40cm"
+            else LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        )
+        bind_local_vsm_gantry_geometry_contract(manifest, contract=contract)
     else:
         bind_current_gantry_geometry_contract(manifest)
     write_outputs(case_root, manifest, beam_rows, cp_rows)
@@ -571,6 +586,80 @@ def persist_rectangular_manifest_paths(
     write_json(manifest_path, manifest, case_root=manifest_path.parents[1])
 
 
+def _evaluate_tally_coverage_advisory(
+    manifest: dict[str, Any],
+    calculation_config: NormalizedCalculationConfig,
+    geometries: list[dict[str, Any]] = (),
+) -> dict[str, Any] | None:
+    """Return a structured advisory when active apertures exceed 3D tally X/Y bounds."""
+    from decimal import Decimal
+
+    x_min_mm = calculation_config.edge_min_cm[0] * Decimal("10")
+    x_max_mm = calculation_config.edge_max_cm[0] * Decimal("10")
+    y_min_mm = calculation_config.edge_min_cm[1] * Decimal("10")
+    y_max_mm = calculation_config.edge_max_cm[1] * Decimal("10")
+
+    decision = manifest.get(PUBLIC_APERTURE_DECISION_FIELD)
+    cp_rows = (
+        decision.get("control_points")
+        if isinstance(decision, dict) and isinstance(decision.get("control_points"), list)
+        else []
+    )
+    candidates = list(cp_rows)
+    if not candidates:
+        for geom in geometries:
+            jaws = geom.get("jaw_positions_cm") or {}
+            candidates.append(
+                {
+                    "segment_id": geom.get("segment_id"),
+                    "x_min_mm": str(Decimal(str(jaws.get("x1", 0))) * Decimal("10")),
+                    "x_max_mm": str(Decimal(str(jaws.get("x2", 0))) * Decimal("10")),
+                    "y_min_mm": str(Decimal(str(jaws.get("y1", 0))) * Decimal("10")),
+                    "y_max_mm": str(Decimal(str(jaws.get("y2", 0))) * Decimal("10")),
+                }
+            )
+    exceeding: list[dict[str, Any]] = []
+    for row in candidates:
+        if not isinstance(row, dict):
+            continue
+        cx0 = Decimal(str(row["x_min_mm"]))
+        cx1 = Decimal(str(row["x_max_mm"]))
+        cy0 = Decimal(str(row["y_min_mm"]))
+        cy1 = Decimal(str(row["y_max_mm"]))
+        if cx0 < x_min_mm or cx1 > x_max_mm or cy0 < y_min_mm or cy1 > y_max_mm:
+            exceeding.append(
+                {
+                    **(
+                        {"beam_number": row["beam_number"], "control_point_index": row.get("control_point_index")}
+                        if "beam_number" in row
+                        else {"segment_id": row.get("segment_id")}
+                    ),
+                    "x_min_mm": row["x_min_mm"],
+                    "x_max_mm": row["x_max_mm"],
+                    "y_min_mm": row["y_min_mm"],
+                    "y_max_mm": row["y_max_mm"],
+                }
+            )
+    if not exceeding:
+        return None
+    return {
+        "status": "advisory_aperture_exceeds_3d_tally_transverse_bounds",
+        "tally_transverse_bounds_mm": {
+            "x_min": format(x_min_mm.normalize(), "f"),
+            "x_max": format(x_max_mm.normalize(), "f"),
+            "y_min": format(y_min_mm.normalize(), "f"),
+            "y_max": format(y_max_mm.normalize(), "f"),
+        },
+        "default_tally_mutated": False,
+        "exceeding_control_points": exceeding,
+        "recommendation": (
+            "Configured 3D dose tally remains unchanged. Supply --calculation-config-path "
+            "(within <= 1,000 bins/axis and <= 10,000,000 total voxels) if full-field "
+            "3D tally coverage is required."
+        ),
+    }
+
+
 def generate_rectangular_phits_workspace(
     *,
     manifest: dict[str, Any],
@@ -588,10 +677,6 @@ def generate_rectangular_phits_workspace(
     calculation_rtdose_preflight: dict[str, Any] | None = None,
     vsm_handoff: ValidatedLocalVsmHandoff | None = None,
 ) -> dict[str, Any]:
-    if vsm_handoff is not None:
-        bind_local_vsm_gantry_geometry_contract(manifest)
-    else:
-        bind_current_gantry_geometry_contract(manifest)
     maxcas = require_positive_integer(maxcas, label="maxcas")
     maxbch = require_positive_integer(maxbch, label="maxbch")
     omp_threads = require_positive_integer(omp_threads, label="omp_threads")
@@ -604,11 +689,22 @@ def generate_rectangular_phits_workspace(
     else:
         machine_config = load_machine_config(machine_config_path)
         machine_config_source = "user_supplied"
+    aperture_policy = resolve_effective_aperture_policy(
+        geometry_mode=GEOMETRY_MODE_RECTANGULAR_3DCRT,
+        vsm_handoff=vsm_handoff,
+        machine_config=machine_config,
+    )
     if vsm_handoff is not None:
+        vsm_contract = (
+            LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT
+            if aperture_policy.policy_id == "local_vsm_40cm"
+            else LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+        )
+        bind_local_vsm_gantry_geometry_contract(manifest, contract=vsm_contract)
         if apply_approved_totfact is True:
             approved_public_model_calibration(
                 machine_config,
-                transport_geometry_contract=LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+                transport_geometry_contract=vsm_contract,
             )
         validate_vsm_history_budget(
             maxcas=maxcas,
@@ -626,6 +722,8 @@ def generate_rectangular_phits_workspace(
         )
         calibration = None
     else:
+        vsm_contract = CURRENT_GANTRY_GEOMETRY_CONTRACT
+        bind_current_gantry_geometry_contract(manifest)
         use_approved_totfact = True if apply_approved_totfact is None else bool(apply_approved_totfact)
         calibration = (
             approved_public_model_calibration(
@@ -638,8 +736,14 @@ def generate_rectangular_phits_workspace(
     prepared_segments = preflight_rectangular_segments(manifest=manifest, case_root=case_root)
 
     geometries = [
-        build_intermediate_geometry(segment, machine_config)
+        build_intermediate_geometry(
+            segment, machine_config, aperture_policy=aperture_policy
+        )
         for segment in prepared_segments
+    ]
+    containment_checks = [
+        validate_accelerator_container_containment(geometry)
+        for geometry in geometries
     ]
     if ct_asset_root is None:
         raise ValueError("rectangular_3dcrt requires validated CT2PHITS assets")
@@ -743,6 +847,9 @@ def generate_rectangular_phits_workspace(
             ),
         )
 
+    tally_coverage_advisory = _evaluate_tally_coverage_advisory(
+        manifest, effective_calculation_config, geometries
+    )
     summary = {
         "case_id": manifest.get("case_id"),
         "workflow_mode": manifest.get("workflow_mode"),
@@ -750,13 +857,33 @@ def generate_rectangular_phits_workspace(
         "geometry_mode": GEOMETRY_MODE_RECTANGULAR_3DCRT,
         "generation_mode": generation_mode,
         GANTRY_GEOMETRY_CONTRACT_FIELD: (
-            LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+            vsm_contract
             if vsm_handoff is not None
             else CURRENT_GANTRY_GEOMETRY_CONTRACT
         ),
+        "aperture_policy": aperture_policy.as_metadata(
+            unverified_boundaries=(
+                vsm_handoff.unverified_boundaries if vsm_handoff is not None else ()
+            )
+        ),
+        "accelerator_containment": {
+            "status": "passed",
+            "leaf_depth_mm": float(machine_config["mlc"]["leaf_depth_mm"]),
+            "leaf_depth_approximation_note": (
+                "Rectangular non-divergent MLC/Y-diaphragm model retains leaf_depth_mm = 200.0 mm "
+                "as a documented research approximation."
+            ),
+            "max_r_xy_cm": max(item["max_r_xy_cm"] for item in containment_checks),
+            "max_r_xyz_cm": max(item["max_r_xyz_cm"] for item in containment_checks),
+        },
         "machine_config_source": machine_config_source,
         "calculation_config": effective_calculation_config.evidence(
             rtdose_preflight=calculation_rtdose_preflight,
+        ),
+        **(
+            {"tally_coverage_advisory": tally_coverage_advisory}
+            if tally_coverage_advisory is not None
+            else {}
         ),
         "segment_runtime": {
             "maxcas": maxcas,
@@ -767,7 +894,10 @@ def generate_rectangular_phits_workspace(
         },
         DOSE_CALIBRATION_PROVENANCE_FIELD: manifest[DOSE_CALIBRATION_PROVENANCE_FIELD],
         **(
-            {LOCAL_VSM_SOURCE_METADATA_FIELD: manifest[LOCAL_VSM_SOURCE_METADATA_FIELD]}
+            {
+                LOCAL_VSM_SOURCE_METADATA_FIELD: manifest[LOCAL_VSM_SOURCE_METADATA_FIELD],
+                "validation_scope": dict(vsm_handoff.manifest["validation_scope"]),
+            }
             if vsm_handoff is not None
             else {}
         ),
@@ -922,11 +1052,21 @@ def prepare_public_3dcrt_workspace(
             if machine_config_path is None
             else load_machine_config(machine_config_path)
         )
+        preflight_aperture_policy = resolve_effective_aperture_policy(
+            geometry_mode=geometry_mode,
+            vsm_handoff=vsm_handoff,
+            machine_config=preflight_machine_config,
+        )
         if vsm_handoff is not None:
+            vsm_contract = (
+                LOCAL_VSM_40CM_GANTRY_GEOMETRY_CONTRACT
+                if preflight_aperture_policy.policy_id == "local_vsm_40cm"
+                else LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT
+            )
             if apply_approved_totfact is True:
                 approved_public_model_calibration(
                     preflight_machine_config,
-                    transport_geometry_contract=LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+                    transport_geometry_contract=vsm_contract,
                 )
             validate_vsm_upstream_clearance(
                 emission_plane_z_cm=vsm_handoff.emission_plane_z_cm,
@@ -989,6 +1129,14 @@ def prepare_public_3dcrt_workspace(
             workflow_mode=workflow_mode,
             expected_output_name=expected_output_name,
             local_vsm=(vsm_handoff is not None),
+            aperture_policy=(
+                preflight_aperture_policy
+                if geometry_mode == GEOMETRY_MODE_RECTANGULAR_3DCRT
+                else BUILT_IN_PUBLIC_20CM
+            ),
+            unverified_boundaries=(
+                vsm_handoff.unverified_boundaries if vsm_handoff is not None else ()
+            ),
         )
         gate_summary = validate_public_strict_3dcrt_gate(manifest)
         libpath_path = write_libpath(
