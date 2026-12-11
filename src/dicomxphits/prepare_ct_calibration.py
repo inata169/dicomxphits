@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from dicomxphits.calculation_config import NormalizedCalculationConfig
+from dicomxphits.ct_material_optimization import (
+    CtMaterialOptimizationError,
+    MAX_PREPARED_CT_MATERIALS,
+    count_ct_material_blocks,
+)
 from dicomxphits.gantry_geometry import render_vsm_source_transform_tr4
 from dicomxphits.local_vsm_source import (
     ValidatedLocalVsmHandoff,
@@ -75,6 +80,8 @@ class CtAssetSet:
     files: Mapping[str, Path]
     sha256: Mapping[str, str]
     voxel_counts: tuple[int, int, int]
+    merged_density_scaling_active: bool = False
+    optimization_report: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -151,7 +158,12 @@ def _parse_ct_voxel_counts(path: Path) -> tuple[int, int, int]:
     return values[0], values[1], values[2]
 
 
-def validate_ct_assets(root: Path, *, confirmed_non_patient_phantom: bool) -> CtAssetSet:
+def validate_ct_assets(
+    root: Path,
+    *,
+    confirmed_non_patient_phantom: bool,
+    optimization_report: Mapping[str, Any] | None = None,
+) -> CtAssetSet:
     if not confirmed_non_patient_phantom:
         raise CtCalibrationError(
             "CT asset preparation requires explicit confirmation that the source is non-patient phantom data"
@@ -171,11 +183,30 @@ def validate_ct_assets(root: Path, *, confirmed_non_patient_phantom: bool) -> Ct
             raise CtCalibrationError(f"required CT asset is empty: {name}")
         files[name] = path
         hashes[name] = _sha256(path)
+    try:
+        material_text = files["CTmaterial.dat"].read_text(encoding="utf-8")
+        material_count = count_ct_material_blocks(material_text)
+    except (UnicodeError, OSError, CtMaterialOptimizationError) as exc:
+        raise CtCalibrationError(f"invalid CTmaterial.dat: {exc}") from exc
+    if material_count > MAX_PREPARED_CT_MATERIALS:
+        raise CtCalibrationError(
+            f"prepared CTmaterial.dat contains {material_count} distinct MAT[...] blocks, "
+            f"exceeding the PEGS5 safety limit of {MAX_PREPARED_CT_MATERIALS}. "
+            "Re-run with --ct-material-optimization prune_and_merge to prune unused universes "
+            "and merge density bands."
+        )
+    merged_scaling = (
+        bool(optimization_report.get("merged_density_scaling_active", False))
+        if isinstance(optimization_report, Mapping)
+        else False
+    )
     return CtAssetSet(
         root=resolved,
         files=files,
         sha256=hashes,
         voxel_counts=_parse_ct_voxel_counts(files["CTusrparam.dat"]),
+        merged_density_scaling_active=merged_scaling,
+        optimization_report=optimization_report,
     )
 
 
@@ -536,6 +567,7 @@ def _render_gui_chassis_input(
     calculation_config: NormalizedCalculationConfig | None = None,
     vsm_source: ValidatedLocalVsmHandoff | None = None,
     vsm_rseed: int | None = None,
+    merged_density_scaling_active: bool = False,
 ) -> str:
     if batches <= 0:
         raise CtCalibrationError("replica batches must be positive")
@@ -693,7 +725,41 @@ def _render_gui_chassis_input(
     rendered = "\n".join(lines) + "\n"
     if vsm_source is None and totfact_per_mu is None and "totfact" in rendered.lower():
         raise CtCalibrationError("calibration input must not contain a totfact")
+    assert_non_usegs_transport_invariant(
+        rendered,
+        merged_density_scaling_active=merged_density_scaling_active,
+    )
     return rendered
+
+
+def assert_non_usegs_transport_invariant(
+    rendered_text: str,
+    *,
+    merged_density_scaling_active: bool,
+) -> None:
+    """Ensure PHITS EGS5 per-cell density scaling is never paired with useGS."""
+    if not merged_density_scaling_active:
+        return
+    try:
+        param_lines = _section_body(rendered_text, "[ Parameters ]", "[ S o u r c e ]")
+    except CtCalibrationError as exc:
+        raise CtCalibrationError(
+            "cannot verify non-useGS invariant without a [ Parameters ] section"
+        ) from exc
+    active_lines = [
+        line.split("$", 1)[0]
+        for line in param_lines
+        if line.split("$", 1)[0].strip()
+    ]
+    joined = "\n".join(active_lines)
+    if re.search(r"\busegs\b", joined, re.IGNORECASE):
+        raise CtCalibrationError(
+            "merged CT material density scaling forbids useGS in PHITS [ Parameters ]"
+        )
+    if not re.search(r"\bnegs\s*=\s*1\b", joined, re.IGNORECASE):
+        raise CtCalibrationError(
+            "merged CT material density scaling requires negs = 1 in PHITS [ Parameters ]"
+        )
 
 
 def _dose_tally_lines(
@@ -832,6 +898,7 @@ def render_ct_runtime_input(
     calculation_config: NormalizedCalculationConfig | None = None,
     vsm_source: ValidatedLocalVsmHandoff | None = None,
     vsm_rseed: int | None = None,
+    merged_density_scaling_active: bool = False,
 ) -> str:
     if maxcas_per_batch <= 0 or batches <= 0:
         raise CtCalibrationError("runtime maxcas and maxbch must be positive")
@@ -850,6 +917,7 @@ def render_ct_runtime_input(
         calculation_config=calculation_config,
         vsm_source=vsm_source,
         vsm_rseed=vsm_rseed,
+        merged_density_scaling_active=merged_density_scaling_active,
     )
 
 

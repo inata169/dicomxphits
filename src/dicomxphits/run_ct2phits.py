@@ -32,6 +32,12 @@ from dicomxphits.ct2phits_datfiles import (
     prepare_ct2phits_assets,
     validate_raw_ct2phits_datfiles,
 )
+from dicomxphits.ct_material_optimization import (
+    CT_MATERIAL_OPTIMIZATION_MODES,
+    CT_MATERIAL_OPTIMIZATION_NONE,
+    CtMaterialOptimizationError,
+    validate_ct_material_optimization_mode,
+)
 from dicomxphits.prepare_ct_calibration import CtCalibrationError
 from dicomxphits.ct_voxel_verification import (
     CtVoxelVerificationError,
@@ -476,11 +482,46 @@ def _verify_workspace_input_snapshots(
         )
 
 
+def validate_hu_table_relative_path(hu_table: str | Path | None) -> Path:
+    if hu_table is None:
+        return CT2PHITS_TABLE_RELATIVE
+    if isinstance(hu_table, bool) or not isinstance(hu_table, (str, Path)):
+        raise Ct2PhitsFrontendError("HU conversion table path must be a relative path string")
+    if isinstance(hu_table, Path):
+        if hu_table.is_absolute():
+            raise Ct2PhitsFrontendError("HU conversion table path must be relative to the RT-PHITS data directory")
+        raw = hu_table.as_posix()
+    else:
+        raw = hu_table
+    if raw == "":
+        return CT2PHITS_TABLE_RELATIVE
+    if raw != raw.strip():
+        raise Ct2PhitsFrontendError("HU conversion table path must not contain leading or trailing whitespace")
+    if "\\" in raw or ":" in raw or raw.startswith("/") or "\x00" in raw:
+        raise Ct2PhitsFrontendError("HU conversion table path must use a safe relative POSIX path inside data/")
+    if '"' in raw or "'" in raw or set(raw).intersection(CMD_ARGUMENT_METACHARACTERS):
+        raise Ct2PhitsFrontendError("HU conversion table path contains unsupported characters")
+    parts = raw.split("/")
+    if len(parts) == 2 and parts[0] == "data":
+        filename = parts[1]
+    elif len(parts) == 1:
+        filename = parts[0]
+    else:
+        raise Ct2PhitsFrontendError("HU conversion table path must point directly to a .data file inside data/")
+    if filename in {"", ".", ".."} or ".." in parts:
+        raise Ct2PhitsFrontendError("HU conversion table path must not contain path traversal")
+    if not filename.lower().endswith(".data") or len(filename) <= len(".data"):
+        raise Ct2PhitsFrontendError("HU conversion table filename must end with .data")
+    return Path("data") / filename
+
+
 def _validate_external_layout(
     *,
     rtphits_root: Path,
     workspace_root: Path,
-) -> tuple[Path, Path, Path, Path]:
+    hu_table: str | Path | None = None,
+) -> tuple[Path, Path, Path, Path, Path]:
+    table_relative = validate_hu_table_relative_path(hu_table)
     root = rtphits_root.resolve()
     if not root.is_dir():
         raise Ct2PhitsFrontendError(
@@ -493,14 +534,23 @@ def _validate_external_layout(
         )
     if batch.is_symlink():
         raise Ct2PhitsFrontendError("RT-PHITS batch file must not be a symbolic link")
-    table = root / CT2PHITS_TABLE_RELATIVE
+    data_dir = root / "data"
+    if data_dir.is_symlink() or not data_dir.is_dir():
+        raise Ct2PhitsFrontendError("RT-PHITS data directory is missing or invalid")
+    data_dir_resolved = data_dir.resolve()
+    table_candidate = root / table_relative
+    if table_candidate.is_symlink():
+        raise Ct2PhitsFrontendError("CT2PHITS HU conversion table must not be a symbolic link")
+    table = table_candidate.resolve()
+    if table.parent != data_dir_resolved:
+        raise Ct2PhitsFrontendError(
+            "CT2PHITS HU conversion table must resolve directly inside RT-PHITS data/"
+        )
     if not table.is_file():
         raise Ct2PhitsFrontendError(
             "required CT2PHITS HU conversion table is missing: "
-            + CT2PHITS_TABLE_RELATIVE.as_posix()
+            + table_relative.as_posix()
         )
-    if table.is_symlink():
-        raise Ct2PhitsFrontendError("CT2PHITS HU conversion table must not be a symbolic link")
 
     workspace = workspace_root.resolve()
     if workspace.exists():
@@ -525,7 +575,7 @@ def _validate_external_layout(
             "CT2PHITS workspace relative path must not contain cmd.exe "
             f"metacharacters: {rendered}"
         )
-    return root, workspace, batch, table
+    return root, workspace, batch, table, table_relative
 
 
 def _relative_rtphits_directory(path: Path, *, rtphits_root: Path) -> str:
@@ -545,6 +595,7 @@ def render_ct2phits_input(
     columns: int,
     coarse_graining: Sequence[object] | None = None,
     bounds: ClipBounds | None = None,
+    hu_table_relative: str | Path | None = None,
 ) -> str:
     if slice_count <= 0:
         raise Ct2PhitsFrontendError("CT2PHITS requires at least one CT slice")
@@ -552,6 +603,7 @@ def render_ct2phits_input(
         raise Ct2PhitsFrontendError(
             "CT2PHITS Rows and Columns must be positive"
         )
+    table_relative = validate_hu_table_relative_path(hu_table_relative).as_posix()
     ct_relative = _relative_rtphits_directory(ct_root, rtphits_root=rtphits_root)
     datfiles_relative = _relative_rtphits_directory(
         datfiles_root,
@@ -562,7 +614,7 @@ def render_ct2phits_input(
     selected.validate(VolumeShape(columns, rows, slice_count, 1.0, 1.0, None))
     return (
         "CT2PHITS input\n"
-        '"data/HumanVoxelTable.data"\n'
+        f'"{table_relative}"\n'
         f'"{ct_relative}"\n'
         f'"{datfiles_relative}"\n'
         f"{selected.first} {selected.last}\n"
@@ -735,6 +787,8 @@ def run_ct2phits_frontend(
     slice_range: Sequence[object] | None = None,
     coarse_graining: Sequence[object] | None = None,
     timeout_seconds: float = 300.0,
+    hu_table: str | Path | None = None,
+    ct_material_optimization: str = CT_MATERIAL_OPTIMIZATION_NONE,
     runner: Runner = _default_runner,
     platform_system: str | None = None,
 ) -> Ct2PhitsFrontendResult:
@@ -747,10 +801,15 @@ def run_ct2phits_frontend(
         raise Ct2PhitsFrontendError("CT2PHITS execution is supported on Windows only")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise Ct2PhitsFrontendError("timeout seconds must be positive and finite")
+    try:
+        optimization_mode = validate_ct_material_optimization_mode(ct_material_optimization)
+    except CtMaterialOptimizationError as exc:
+        raise Ct2PhitsFrontendError(str(exc)) from exc
 
-    root, workspace, batch, table = _validate_external_layout(
+    root, workspace, batch, table, table_relative = _validate_external_layout(
         rtphits_root=rtphits_root,
         workspace_root=workspace_root,
+        hu_table=hu_table,
     )
     selected = select_ct_series(
         ct_dicom_root,
@@ -894,6 +953,7 @@ def run_ct2phits_frontend(
                 columns=selected.columns,
                 coarse_graining=coarse_values,
                 bounds=bounds,
+                hu_table_relative=table_relative,
             ),
             encoding="utf-8",
             newline="\n",
@@ -927,6 +987,8 @@ def run_ct2phits_frontend(
         "ct2phits_input": {
             "path": CT2PHITS_INPUT_NAME,
             "signature": "CT2PHITS input",
+            "hu_table_relative_path": table_relative.as_posix(),
+            "ct_material_optimization": optimization_mode,
             "slice_range": [bounds.first, bounds.last],
             "clipping": [bounds.nx_min, bounds.nx_max, bounds.ny_min, bounds.ny_max],
             "coarse_graining": list(coarse_values),
@@ -935,7 +997,7 @@ def run_ct2phits_frontend(
         "generated_output_contract": list(CT2PHITS_GENERATED_NAMES),
         "tool_input_sha256": {
             "RTphits_win.bat": batch_sha256,
-            CT2PHITS_TABLE_RELATIVE.as_posix(): table_sha256,
+            table_relative.as_posix(): table_sha256,
         },
         "downstream_raw_datfiles_contract": list(RAW_CT2PHITS_NAMES),
         "cttrans_contract": {
@@ -995,6 +1057,7 @@ def run_ct2phits_frontend(
     voxel_verification: dict[str, Any] | None = None
     raw_hashes: dict[str, str] | None = None
     prepared_hashes: dict[str, str] | None = None
+    prepared_metadata: dict[str, Any] | None = None
     placement_origin_cm: tuple[float, float, float] | None = None
     pre_run_outputs_absent = False
     try:
@@ -1051,6 +1114,7 @@ def run_ct2phits_frontend(
                 selected.files[bounds.first - 1]
                 if is_clipped else None
             ),
+            ct_material_optimization=optimization_mode,
         )
         placement_origin_cm = prepared.placement_origin_dicom_cm
         if (expected_voxel_counts is not None
@@ -1088,6 +1152,13 @@ def run_ct2phits_frontend(
             raise Ct2PhitsFrontendError("CT2PHITS tool inputs changed during verification")
         inventory = post_handoff_inventory
         prepared_hashes = dict(prepared.assets.sha256)
+        prepared_metadata = {
+            "hu_table_relative_path": table_relative.as_posix(),
+            "ct_material_optimization": {
+                **dict(prepared.optimization_report or {}),
+                "hu_table_relative_path": table_relative.as_posix(),
+            },
+        }
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         stdout = _output_text(exc.stdout)
@@ -1149,6 +1220,7 @@ def run_ct2phits_frontend(
         "voxel_verification": voxel_verification,
         "raw_datfiles_sha256": raw_hashes,
         "prepared_assets_sha256": prepared_hashes,
+        "prepared_assets_metadata": prepared_metadata,
         "placement_origin_dicom_cm": (
             list(placement_origin_cm) if placement_origin_cm is not None else None
         ),
@@ -1194,6 +1266,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pixel-clipping", nargs=4, metavar=("NX_MIN", "NX_MAX", "NY_MIN", "NY_MAX"))
     parser.add_argument("--slice-range", nargs=2, metavar=("FIRST", "LAST"))
     parser.add_argument("--coarse-graining", nargs=3, metavar=("NXC", "NYC", "NZC"))
+    parser.add_argument(
+        "--hu-table",
+        default=None,
+        help="Opt-in HU conversion table relative path inside RT-PHITS data/ (default: data/HumanVoxelTable.data)",
+    )
+    parser.add_argument(
+        "--ct-material-optimization",
+        choices=CT_MATERIAL_OPTIMIZATION_MODES,
+        default=CT_MATERIAL_OPTIMIZATION_NONE,
+        help="Prepared CT material optimization mode (default: none)",
+    )
     parser.add_argument("--timeout-seconds", type=float, default=300.0)
     parser.add_argument(
         "--confirm-non-patient-phantom",
@@ -1217,6 +1300,8 @@ def main(argv: list[str] | None = None) -> int:
             slice_range=args.slice_range,
             coarse_graining=args.coarse_graining,
             timeout_seconds=args.timeout_seconds,
+            hu_table=args.hu_table,
+            ct_material_optimization=args.ct_material_optimization,
         )
     except Ct2PhitsFrontendError as exc:
         print(f"CT2PHITS frontend failed: {exc}", file=sys.stderr)

@@ -24,6 +24,11 @@ from dicomxphits.ct2phits_datfiles import (
     PreparedCt2PhitsSet,
     prepare_ct2phits_assets,
 )
+from dicomxphits.ct_material_optimization import (
+    CT_MATERIAL_OPTIMIZATION_MODES,
+    CT_MATERIAL_OPTIMIZATION_NONE,
+    validate_ct_material_optimization_mode,
+)
 from dicomxphits.machine_config import (
     load_machine_config,
     public_default_machine_config,
@@ -146,6 +151,23 @@ def _clipped_ct2phits_evidence(
     if digest.hexdigest() != recorded_hashes[relative]:
         raise ValueError("clipped CT2PHITS placement slice changed")
     return selected, manifest, summary
+
+
+def _adjacent_hu_table_relative_path(ct_datfiles_root: Path | None) -> str | None:
+    if ct_datfiles_root is None:
+        return None
+    manifest_path = ct_datfiles_root.resolve().parent / "ct2phits_workspace_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    input_record = manifest.get("ct2phits_input") if isinstance(manifest, dict) else None
+    if not isinstance(input_record, dict):
+        return None
+    table = input_record.get("hu_table_relative_path")
+    return table if isinstance(table, str) and table.strip() else None
 
 
 @dataclass(frozen=True)
@@ -760,6 +782,7 @@ def generate_rectangular_phits_workspace(
     calculation_config: NormalizedCalculationConfig | None = None,
     calculation_rtdose_preflight: dict[str, Any] | None = None,
     vsm_handoff: ValidatedLocalVsmHandoff | None = None,
+    ct_hu_table_relative_path: str | None = None,
 ) -> dict[str, Any]:
     maxcas = require_positive_integer(maxcas, label="maxcas")
     maxbch = require_positive_integer(maxbch, label="maxbch")
@@ -834,6 +857,9 @@ def generate_rectangular_phits_workspace(
     asset_set = validate_ct_assets(
         ct_asset_root,
         confirmed_non_patient_phantom=confirmed_non_patient_phantom,
+        optimization_report=(
+            ct_preparation.optimization_report if ct_preparation is not None else None
+        ),
     )
     rendered_inputs = []
     rseed_by_segment: dict[str, int] = {}
@@ -875,6 +901,7 @@ def generate_rectangular_phits_workspace(
                     ),
                     vsm_source=vsm_handoff,
                     vsm_rseed=segment_rseed,
+                    merged_density_scaling_active=asset_set.merged_density_scaling_active,
                 ),
             )
         )
@@ -1003,6 +1030,16 @@ def generate_rectangular_phits_workspace(
             )
         ),
         "manifest_is_canonical": True,
+        **(
+            {
+                "ct_material_optimization": {
+                    **dict(ct_preparation.optimization_report),
+                    "hu_table_relative_path": ct_hu_table_relative_path,
+                }
+            }
+            if ct_preparation is not None and ct_preparation.optimization_report is not None
+            else {}
+        ),
         "ct_voxel_assets": (
             {
                 "status": "validated_and_copied",
@@ -1095,10 +1132,12 @@ def prepare_public_3dcrt_workspace(
     omp_threads: int = DEFAULT_SEGMENT_OMP_THREADS,
     vsm_source_dir: Path | None = None,
     vsm_manifest_name: str = DEFAULT_VSM_MANIFEST_NAME,
+    ct_material_optimization: str = CT_MATERIAL_OPTIMIZATION_NONE,
 ) -> dict[str, Any]:
     maxcas = require_positive_integer(maxcas, label="maxcas")
     maxbch = require_positive_integer(maxbch, label="maxbch")
     omp_threads = require_positive_integer(omp_threads, label="omp_threads")
+    ct_material_optimization = validate_ct_material_optimization_mode(ct_material_optimization)
     validate_geometry_mode_args(geometry_mode=geometry_mode, machine_config_path=machine_config_path)
     require_tool_paths(paths, geometry_mode=geometry_mode)
     vsm_handoff: ValidatedLocalVsmHandoff | None = None
@@ -1184,6 +1223,7 @@ def prepare_public_3dcrt_workspace(
             placement_reference_dicom=(
                 clipped_evidence[0] if clipped_evidence is not None else None
             ),
+            ct_material_optimization=ct_material_optimization,
         )
         if clipped_evidence is not None:
             _selected, frontend_manifest, frontend_summary = clipped_evidence
@@ -1227,6 +1267,7 @@ def prepare_public_3dcrt_workspace(
             workspace_root,
             phits_root_folder=paths.phits_root_folder,
         )
+        ct_hu_table_relative_path = _adjacent_hu_table_relative_path(ct_datfiles_root)
         phits_summary = generate_rectangular_phits_workspace(
             manifest=manifest,
             case_root=workspace_root,
@@ -1242,6 +1283,7 @@ def prepare_public_3dcrt_workspace(
             calculation_config=calculation_config,
             calculation_rtdose_preflight=calculation_rtdose_preflight,
             vsm_handoff=vsm_handoff,
+            ct_hu_table_relative_path=ct_hu_table_relative_path,
         )
     rtplan_summary_path = rtplan_path.name
     workspace_summary_path = "."
@@ -1370,6 +1412,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_VSM_MANIFEST_NAME,
         help="Manifest JSON basename inside --vsm-source-dir",
     )
+    parser.add_argument(
+        "--ct-material-optimization",
+        choices=CT_MATERIAL_OPTIMIZATION_MODES,
+        default=CT_MATERIAL_OPTIMIZATION_NONE,
+        help="Prepared CT material optimization mode (default: none)",
+    )
     return parser
 
 
@@ -1416,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.vsm_source_dir) if args.vsm_source_dir else None
             ),
             vsm_manifest_name=args.vsm_manifest_name,
+            ct_material_optimization=args.ct_material_optimization,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

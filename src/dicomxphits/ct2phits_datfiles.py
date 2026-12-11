@@ -11,6 +11,11 @@ from typing import Any, Mapping, Sequence
 
 import pydicom
 
+from dicomxphits.ct_material_optimization import (
+    CT_MATERIAL_OPTIMIZATION_NONE,
+    CtMaterialOptimizationError,
+    optimize_ct_materials,
+)
 from dicomxphits.prepare_ct_calibration import CtAssetSet, validate_ct_assets
 
 
@@ -58,6 +63,7 @@ class PreparedCt2PhitsSet:
     ct_series_instance_uid: str
     ct_slice_count: int
     placement_origin_dicom_cm: tuple[float, float, float] | None = None
+    optimization_report: Mapping[str, Any] | None = None
 
 
 def _sha256(path: Path) -> str:
@@ -449,6 +455,7 @@ def prepare_ct2phits_assets(
     output_root: Path,
     confirmed_non_patient_phantom: bool,
     placement_reference_dicom: Path | None = None,
+    ct_material_optimization: str = CT_MATERIAL_OPTIMIZATION_NONE,
 ) -> PreparedCt2PhitsSet:
     raw = validate_raw_ct2phits_datfiles(
         raw_datfiles_root,
@@ -472,6 +479,15 @@ def prepare_ct2phits_assets(
         expected_frame_uid=frame_uid,
     )
     shift = _iec_shift(placement_origin, isocenter)
+    try:
+        optimization = optimize_ct_materials(
+            material_text=raw.files["CTmaterial.dat"].read_text(encoding="utf-8"),
+            universe_text=raw.files["CTuniverse.dat"].read_text(encoding="utf-8"),
+            voxel_text=raw.files["CTvoxel.dat"].read_text(encoding="utf-8"),
+            mode=ct_material_optimization,
+        )
+    except (CtMaterialOptimizationError, UnicodeError, OSError) as exc:
+        raise Ct2PhitsDatfilesError(str(exc)) from exc
 
     output = output_root.resolve()
     if output.exists():
@@ -490,13 +506,28 @@ def prepare_ct2phits_assets(
         newline="\n",
     )
     shutil.copyfile(raw.files["CTsurf.dat"], output / "CTsurf.dat")
-    shutil.copyfile(raw.files["CTmaterial.dat"], output / "CTmaterial.dat")
-    shutil.copyfile(raw.files["CTuniverse.dat"], output / "CTuniverse.inp")
+    if optimization.material_text is None:
+        shutil.copyfile(raw.files["CTmaterial.dat"], output / "CTmaterial.dat")
+    else:
+        (output / "CTmaterial.dat").write_text(
+            optimization.material_text,
+            encoding="utf-8",
+            newline="\n",
+        )
+    if optimization.universe_text is None:
+        shutil.copyfile(raw.files["CTuniverse.dat"], output / "CTuniverse.inp")
+    else:
+        (output / "CTuniverse.inp").write_text(
+            optimization.universe_text,
+            encoding="utf-8",
+            newline="\n",
+        )
     shutil.copyfile(raw.files["CTvoxel.dat"], output / "CTvoxel.inp")
 
     assets = validate_ct_assets(
         output,
         confirmed_non_patient_phantom=True,
+        optimization_report=optimization.report,
     )
     return PreparedCt2PhitsSet(
         assets=assets,
@@ -508,4 +539,5 @@ def prepare_ct2phits_assets(
         frame_of_reference_uid=frame_uid,
         ct_series_instance_uid=series_uid,
         ct_slice_count=slice_count,
+        optimization_report=optimization.report,
     )

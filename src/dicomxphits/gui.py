@@ -14,7 +14,19 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, MutableMapping, Sequence
 from dicomxphits.ct_pixel_clipping import ClipBounds, ClipError, coarse_coverage
-from dicomxphits.run_ct2phits import CT2PHITS_COARSE_GRAINING, select_ct_series
+from dicomxphits.ct_material_optimization import (
+    CT_MATERIAL_OPTIMIZATION_MODES,
+    CT_MATERIAL_OPTIMIZATION_NONE,
+    CtMaterialOptimizationError,
+    validate_ct_material_optimization_mode,
+)
+from dicomxphits.run_ct2phits import (
+    CT2PHITS_COARSE_GRAINING,
+    CT2PHITS_TABLE_RELATIVE,
+    Ct2PhitsFrontendError,
+    select_ct_series,
+    validate_hu_table_relative_path,
+)
 
 from dicomxphits import __version__
 from dicomxphits.gui_tool_profile import (
@@ -22,6 +34,7 @@ from dicomxphits.gui_tool_profile import (
     TOOL_PROFILE_MODES,
     TOOL_PROFILE_STANDARD,
     ToolProfileResolution,
+    list_rtphits_hu_tables,
     resolve_tool_profile,
     standard_profile_matches_values,
 )
@@ -78,6 +91,7 @@ GUI_DEFAULTS_ENV_VAR = "DICOMXPHITS_GUI_DEFAULTS_JSON"
 GUI_DEFAULTS_FILE_NAME = "dicomxphits.gui.local.json"
 GUI_SETTINGS_VERSION = 5
 DEFAULT_CT2PHITS_TIMEOUT_SECONDS = 300.0
+DEFAULT_CT2PHITS_HU_TABLE = CT2PHITS_TABLE_RELATIVE.as_posix()
 RTDOSE_NOT_PREPARED = "not_prepared"
 RTDOSE_PREPARED = "prepared"
 RTDOSE_COMPLETED = "completed"
@@ -113,6 +127,8 @@ PERSISTED_GUI_FIELDS = (
     *CUSTOM_TOOL_SETTING_FIELDS.values(),
     "rtdose_template_dicom",
     "machine_config_path",
+    "ct2phits_hu_table",
+    "ct_material_optimization",
     *RUNTIME_SETTING_DEFAULTS,
 )
 GUI_HELP_TEXT = f"""\
@@ -170,6 +186,8 @@ class GuiConfig:
     ct_clipping_bounds: tuple[int, int, int, int, int, int] | None = None
     ct_coarse_graining: tuple[str, str, str] = ("8", "8", "2")
     ct2phits_timeout_seconds: float = DEFAULT_CT2PHITS_TIMEOUT_SECONDS
+    ct2phits_hu_table: str = DEFAULT_CT2PHITS_HU_TABLE
+    ct_material_optimization: str = CT_MATERIAL_OPTIMIZATION_NONE
     maxcas: int | str = DEFAULT_SEGMENT_MAXCAS
     maxbch: int | str = DEFAULT_SEGMENT_MAXBCH
     omp_threads: int | str = DEFAULT_SEGMENT_OMP_THREADS
@@ -530,6 +548,37 @@ def _normalized_runtime_setting(value: object, *, field_name: str) -> str | None
     return str(int(text))
 
 
+def _normalized_ct_material_optimization(value: object) -> str:
+    if not isinstance(value, str):
+        return CT_MATERIAL_OPTIMIZATION_NONE
+    try:
+        return validate_ct_material_optimization_mode(value)
+    except CtMaterialOptimizationError:
+        return CT_MATERIAL_OPTIMIZATION_NONE
+
+
+def _normalized_hu_table_setting(
+    value: object,
+    *,
+    rtphits_root: str,
+) -> str:
+    if not isinstance(value, str):
+        return DEFAULT_CT2PHITS_HU_TABLE
+    try:
+        relative = validate_hu_table_relative_path(value).as_posix()
+    except Ct2PhitsFrontendError:
+        return DEFAULT_CT2PHITS_HU_TABLE
+    if relative == DEFAULT_CT2PHITS_HU_TABLE:
+        return DEFAULT_CT2PHITS_HU_TABLE
+    if str(rtphits_root).strip():
+        root_path = Path(rtphits_root).expanduser()
+        if (root_path / "data").is_dir() and not (root_path / "data").is_symlink():
+            available = list_rtphits_hu_tables(root_path)
+            if relative not in available:
+                return DEFAULT_CT2PHITS_HU_TABLE
+    return relative
+
+
 def validate_prepare_handoff_selection(
     *,
     manual_handoff_selected: bool,
@@ -563,8 +612,20 @@ def validate_stage(
     if spec.key == "run_ct2phits":
         _ct2phits_timeout_value(config)
         _ct2phits_coarse_values(config)
+        try:
+            validate_hu_table_relative_path(config.ct2phits_hu_table)
+        except Ct2PhitsFrontendError as exc:
+            raise GuiValidationError(str(exc)) from exc
+        try:
+            validate_ct_material_optimization_mode(config.ct_material_optimization)
+        except CtMaterialOptimizationError as exc:
+            raise GuiValidationError(str(exc)) from exc
 
     if spec.key == "prepare_workspace":
+        try:
+            validate_ct_material_optimization_mode(config.ct_material_optimization)
+        except CtMaterialOptimizationError as exc:
+            raise GuiValidationError(str(exc)) from exc
         for field_name in RUNTIME_SETTING_DEFAULTS:
             _runtime_setting_value(config, field_name)
         if geometry_mode not in GEOMETRY_MODES:
@@ -731,6 +792,12 @@ def build_stage_command(config: GuiConfig, spec: StageSpec) -> list[str]:
         coarse = _ct2phits_coarse_values(config)
         if coarse != CT2PHITS_COARSE_GRAINING:
             command.extend(["--coarse-graining", *(str(x) for x in coarse)])
+        hu_table_rel = validate_hu_table_relative_path(config.ct2phits_hu_table).as_posix()
+        if hu_table_rel != DEFAULT_CT2PHITS_HU_TABLE:
+            command.extend(["--hu-table", hu_table_rel])
+        opt_mode = validate_ct_material_optimization_mode(config.ct_material_optimization)
+        if opt_mode != CT_MATERIAL_OPTIMIZATION_NONE:
+            command.extend(["--ct-material-optimization", opt_mode])
         command.append("--confirm-non-patient-phantom")
     elif spec.key == "prepare_workspace":
         geometry_mode = geometry_mode_value(config)
@@ -765,6 +832,7 @@ def build_stage_command(config: GuiConfig, spec: StageSpec) -> list[str]:
                 ]
             )
         if geometry_mode == GEOMETRY_MODE_RECTANGULAR_3DCRT:
+            opt_mode = validate_ct_material_optimization_mode(config.ct_material_optimization)
             command.extend(
                 [
                     "--maxcas",
@@ -777,6 +845,11 @@ def build_stage_command(config: GuiConfig, spec: StageSpec) -> list[str]:
                     str(_resolved_path(config, "ct_datfiles_root")),
                     "--ct-reference-dicom",
                     str(_resolved_path(config, "ct_reference_dicom")),
+                    *(
+                        ["--ct-material-optimization", opt_mode]
+                        if opt_mode != CT_MATERIAL_OPTIMIZATION_NONE
+                        else []
+                    ),
                     "--confirm-non-patient-phantom",
                 ]
             )
@@ -1778,6 +1851,8 @@ def _base_default_values() -> dict[str, str]:
         "ct_coarse_y": str(CT2PHITS_COARSE_GRAINING[1]),
         "ct_coarse_z": str(CT2PHITS_COARSE_GRAINING[2]),
         "ct2phits_timeout_seconds": f"{DEFAULT_CT2PHITS_TIMEOUT_SECONDS:g}",
+        "ct2phits_hu_table": DEFAULT_CT2PHITS_HU_TABLE,
+        "ct_material_optimization": CT_MATERIAL_OPTIMIZATION_NONE,
         "rtplan_path": "",
         "workspace_root": "",
         "existing_ct2phits_workspace_root": "",
@@ -1884,6 +1959,13 @@ def _default_values(defaults_path: Path | None = None) -> dict[str, str]:
         and values["phits_installation_folder"].strip()
     ):
         values.update(resolve_tool_profile(values).values())
+    values["ct_material_optimization"] = _normalized_ct_material_optimization(
+        values.get("ct_material_optimization")
+    )
+    values["ct2phits_hu_table"] = _normalized_hu_table_setting(
+        values.get("ct2phits_hu_table"),
+        rtphits_root=values["rtphits_root"],
+    )
     return values
 
 
@@ -1956,6 +2038,13 @@ def _save_gui_settings(
                     previous.get(key), field_name=key
                 )
             payload[key] = normalized or RUNTIME_SETTING_DEFAULTS[key]
+        elif key == "ct_material_optimization":
+            payload[key] = _normalized_ct_material_optimization(value)
+        elif key == "ct2phits_hu_table":
+            payload[key] = _normalized_hu_table_setting(
+                value,
+                rtphits_root="",
+            )
         elif isinstance(value, str):
             payload[key] = value
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2825,6 +2914,23 @@ def _build_gui() -> int:
                 for name, value in tool_profile_resolution.values().items():
                     if name != "phits_installation_folder":
                         values[name].set(value)
+            available_tables = getattr(tool_profile_resolution, "available_hu_tables", ()) or (
+                DEFAULT_CT2PHITS_HU_TABLE,
+            )
+            hu_table_combo.configure(values=available_tables)
+            current_table = _normalized_hu_table_setting(
+                values["ct2phits_hu_table"].get(),
+                rtphits_root=str(getattr(tool_profile_resolution, "rtphits_root", "")),
+            )
+            if current_table not in available_tables:
+                current_table = available_tables[0]
+            if values["ct2phits_hu_table"].get() != current_table:
+                values["ct2phits_hu_table"].set(current_table)
+            current_opt = _normalized_ct_material_optimization(
+                values["ct_material_optimization"].get()
+            )
+            if values["ct_material_optimization"].get() != current_opt:
+                values["ct_material_optimization"].set(current_opt)
             if tool_profile_resolution.ready:
                 profile_name = tool_profile_resolution.layout_id or "custom layout"
                 tool_profile_status.set(f"Ready — {profile_name}")
@@ -2878,6 +2984,8 @@ def _build_gui() -> int:
                 values["ct_coarse_z"].get(),
             ),
             ct2phits_timeout_seconds=timeout,
+            ct2phits_hu_table=values["ct2phits_hu_table"].get(),
+            ct_material_optimization=values["ct_material_optimization"].get(),
             maxcas=values["maxcas"].get(),
             maxbch=values["maxbch"].get(),
             omp_threads=values["omp_threads"].get(),
@@ -3608,6 +3716,26 @@ def _build_gui() -> int:
     ttk.Entry(
         ct2_advanced, textvariable=values["ct2phits_timeout_seconds"], width=10
     ).grid(row=0, column=3, sticky="e")
+    ttk.Label(ct2_advanced, text="HU table", style="Surface.TLabel").grid(
+        row=1, column=0, padx=(0, 14), pady=(6, 0), sticky="w"
+    )
+    hu_table_combo = ttk.Combobox(
+        ct2_advanced,
+        textvariable=values["ct2phits_hu_table"],
+        values=(DEFAULT_CT2PHITS_HU_TABLE,),
+        state="readonly",
+    )
+    hu_table_combo.grid(row=1, column=1, padx=(0, 10), pady=(6, 0), sticky="ew")
+    ttk.Label(ct2_advanced, text="Material optimization", style="Surface.TLabel").grid(
+        row=1, column=2, padx=(10, 8), pady=(6, 0), sticky="w"
+    )
+    ttk.Combobox(
+        ct2_advanced,
+        textvariable=values["ct_material_optimization"],
+        values=CT_MATERIAL_OPTIMIZATION_MODES,
+        state="readonly",
+        width=18,
+    ).grid(row=1, column=3, pady=(6, 0), sticky="e")
     ttk.Button(
         tool_frame,
         text="Validate and save setup",
