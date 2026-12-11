@@ -392,13 +392,21 @@ def _reconstructed_geometry_binding(
     reconstructed_segments = reconstructed.get("segments")
     if not isinstance(reconstructed_segments, list):
         raise ValueError("Reconstructed RT Plan manifest is missing segments")
+    # Preparation adds these fields after RT Plan segment construction. The
+    # complete manifest, including calculation bindings, is still hash-bound
+    # independently by the Sumtally/RTDOSE provenance gates.
+    preparation_fields = {
+        "phits_input_path",
+        "calculation_geometry_sha256",
+        "calculation_tally_geometry_sha256",
+    }
     recorded_geometry = [
-        {key: value for key, value in segment.items() if key != "phits_input_path"}
+        {key: value for key, value in segment.items() if key not in preparation_fields}
         for segment in segments
         if isinstance(segment, dict)
     ]
     reconstructed_geometry = [
-        {key: value for key, value in segment.items() if key != "phits_input_path"}
+        {key: value for key, value in segment.items() if key not in preparation_fields}
         for segment in reconstructed_segments
         if isinstance(segment, dict)
     ]
