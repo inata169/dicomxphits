@@ -20,6 +20,18 @@ to convert the full validated source volume with the `8 8 2` default:
   physical-Z slice order, not DICOM InstanceNumber values.
 - `--coarse-graining X Y Z` sets the number of source indices per output voxel.
   X and Y must be equal positive integers; Z must be from 1 through 4.
+- `--hu-table RELATIVE_PATH` opts into an alternate regular, non-symlink
+  `.data` HU conversion table located directly inside `<rtphits-root>/data/`
+  (for example `data/MyTable.data` or `MyTable.data`). Omit it to use the
+  unchanged public default `data/HumanVoxelTable.data`.
+- `--ct-material-optimization {none,prune_only,prune_and_merge}` selects how
+  prepared `CTmaterial.dat` and `CTuniverse.inp` are written while keeping raw
+  `DATfiles/` and `CTvoxel.inp` universe IDs untouched (`none` default copies
+  verbatim; `prune_only` drops unreferenced universes/materials; `prune_and_merge`
+  prunes unused universes and merges identical-composition universes within
+  Sternheimer density bands while preserving every cell's exact original mass
+  density). Prepared `CTmaterial.dat` is fail-closed guarded at `64` materials,
+  and merged density scaling enforces `negs = 1` without `useGS`.
 
 Each selected axis must contain at least one complete group. Incomplete groups
 at the high end are discarded and the requested and retained bounds are
@@ -100,6 +112,13 @@ the original IAEA files.
 3D tally (`30.3 x 30.3 cm2`). A supplied file is validated before workspace mutation and is bound
 to every active segment; it does not change the PDD tally. Actual segment and
 Sumtally output mesh geometry remains authoritative for Sumtally and RTDOSE.
+
+`--ct-material-optimization {none,prune_only,prune_and_merge}` is also supported
+on `dicomxphits-prepare-3dcrt-workspace` (default `none`) so workflows prepared
+from `--ct-datfiles-root` benefit from unused-universe pruning and Sternheimer
+density-band PEGS5 merging (`<= 64` materials, non-`useGS` invariant enforced,
+provenance recorded in `phits_generation_summary.json` under
+`ct_material_optimization`) while raw `DATfiles/` stay unaltered.
 
 `--vsm-source-dir` (with optional `--vsm-manifest-name`) opts into a locally
 generated `vsm_source_handoff_v1` particle source (`s-type = 17`, `trcl = 4`,

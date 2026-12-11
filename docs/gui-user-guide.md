@@ -145,7 +145,7 @@ This setup validation checks required paths only. It does not run PHITS or anoth
 
 For PHITS `3.37` output verification, `dicomxphits` accepts bounded `3.37x` patch-series markers (`Version = 3.37[0-9]` in `phits.out`, and `msdl: {\it calculated by \PHITS}` with `3.37` or `3.37[0-9]` in tallies) while enforcing exact raw-marker matching across paired files and failing closed on mixed patches or non-`3.37x` versions. Real PHITS `3.371` outputs have not yet been empirically verified here; verify one synthetic phantom run before long runs on `3.371`.
 
-Stable tool paths, runtime preferences, and the most recent Browse locations may be saved. The RT Plan, CT folder, case output, non-patient confirmation, and overwrite permission are never restored automatically.
+Stable tool paths, runtime preferences, HU conversion table selection (`data/HumanVoxelTable.data` default), CT material optimization preference (`none` default), and the most recent Browse locations may be saved. On launch, saved HU table and optimization preferences are revalidated and fall back safely to defaults when missing or invalid. The RT Plan, CT folder, case output, non-patient confirmation, and overwrite permission are never restored automatically.
 
 ### Continue an existing calculation after restart
 
@@ -182,21 +182,22 @@ Select **1 CT2PHITS**.
    - In the standard profile, it is derived automatically below `<RT-PHITS root>\work\`.
    - The directory must not exist before the run.
 4. If the CT folder contains multiple series, enter the intended UID in **Series UID (optional)** under Tool settings.
-5. Normally, keep the **Timeout (seconds)** default of `300`.
-6. Select **I confirm non-patient phantom data**.
-7. To retain only a manually chosen CT box, open **CT images / Clipping range…**.
+5. Normally, keep **HU table** at `data/HumanVoxelTable.data` and **Material optimization** at `none`. To use another `.data` table present directly inside `<RT-PHITS root>\data\` without renaming files inside RT-PHITS, choose it from **HU table** under Tool settings; for high-resolution multi-bin tables, select `prune_and_merge` under **Material optimization** so unused universes are pruned and identical compositions are merged by Sternheimer density bands (`<= 64` PEGS5 materials, exact cell densities retained).
+6. Normally, keep the **Timeout (seconds)** default of `300`.
+7. Select **I confirm non-patient phantom data**.
+8. To retain only a manually chosen CT box, open **CT images / Clipping range…**.
    Inspect the linked Axial, Coronal, and Sagittal views; choose opposite
    corners in one view or edit the six inclusive source-index fields. Select
    **Apply** to use the box for this case. The GUI does not recognize a couch
    or remove unwanted material that remains inside the box.
-8. Set the case-local **Coarse graining** fields if needed. X and Y must be
+9. Set the case-local **Coarse graining** fields if needed. X and Y must be
    the same positive integer; Z must be from 1 through 4. The default is
    `8 8 2`. At least one complete coarse voxel must fit on every axis.
-9. Select **Run CT2PHITS**. If incomplete groups at the high end will be
-   discarded, review the warning's retained bounds before continuing.
-10. Review the Activity log and sidebar status. For a crop or non-default
+10. Select **Run CT2PHITS**. If incomplete groups at the high end will be
+    discarded, review the warning's retained bounds before continuing.
+11. Review the Activity log and sidebar status. For a crop or non-default
     factors, the frontend verifies the grid and every material voxel against
-    the frozen CT and conversion table before accepting the handoff.
+    the frozen CT and selected conversion table before accepting the handoff.
 
 After success, the GUI automatically hands these items to the next stage:
 

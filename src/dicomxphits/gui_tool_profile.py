@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from dicomxphits.run_ct2phits import (
+    Ct2PhitsFrontendError,
+    validate_hu_table_relative_path,
+)
+
 
 TOOL_PROFILE_STANDARD = "standard"
 TOOL_PROFILE_CUSTOM = "custom"
@@ -63,6 +68,7 @@ class ToolProfileResolution:
     phits_executable_path: str
     phits2dicom_executable_path: str
     issues: tuple[ToolProfileIssue, ...]
+    available_hu_tables: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
@@ -94,6 +100,37 @@ def _resolved_path_or_none(value: str | Path) -> Path | None:
         return Path(value).expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def list_rtphits_hu_tables(rtphits_root: str | Path) -> tuple[str, ...]:
+    """Non-recursively list safe regular .data HU table candidates in RT-PHITS data/."""
+    raw = str(rtphits_root).strip()
+    if not raw:
+        return ()
+    root = _resolved_path_or_none(raw)
+    if root is None or not root.is_dir():
+        return ()
+    data_dir = root / "data"
+    if data_dir.is_symlink() or not data_dir.is_dir():
+        return ()
+    try:
+        entries = list(data_dir.iterdir())
+    except OSError:
+        return ()
+    candidates: list[str] = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if not entry.name.lower().endswith(".data"):
+            continue
+        try:
+            rel = validate_hu_table_relative_path(f"data/{entry.name}").as_posix()
+        except Ct2PhitsFrontendError:
+            continue
+        candidates.append(rel)
+    default_rel = RTPHITS_HU_TABLE_RELATIVE.as_posix()
+    unique = sorted(set(candidates), key=lambda item: (0 if item == default_rel else 1, item.lower()))
+    return tuple(unique)
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -251,6 +288,11 @@ def resolve_standard_tool_profile(
                 )
             )
 
+    available_hu_tables = (
+        list_rtphits_hu_tables(rtphits_root)
+        if rtphits_within_root and rtphits_root.is_dir()
+        else ()
+    )
     return ToolProfileResolution(
         mode=TOOL_PROFILE_STANDARD,
         layout_id=STANDARD_WINDOWS_LAYOUT_ID,
@@ -262,6 +304,7 @@ def resolve_standard_tool_profile(
         ),
         phits2dicom_executable_path=phits2dicom_path,
         issues=tuple(issues),
+        available_hu_tables=available_hu_tables,
     )
 
 
@@ -332,6 +375,11 @@ def validate_custom_tool_profile(
             )
         )
 
+    available_hu_tables = (
+        list_rtphits_hu_tables(rtphits_root)
+        if rtphits_root is not None and rtphits_root.is_dir()
+        else ()
+    )
     return ToolProfileResolution(
         mode=TOOL_PROFILE_CUSTOM,
         layout_id=None,
@@ -349,6 +397,7 @@ def validate_custom_tool_profile(
             else ""
         ),
         issues=tuple(issues),
+        available_hu_tables=available_hu_tables,
     )
 
 
