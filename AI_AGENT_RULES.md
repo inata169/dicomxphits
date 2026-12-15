@@ -21,6 +21,23 @@ record the evidence, and ask a human.
   dose factor after machine-model changes.
 - Do not claim clinical commissioning, clinical validity, patient QA, vendor
   certification, endorsement, or compatibility beyond the documented tests.
+- New public capabilities and OpenSpec proposals must explicitly state their
+  general education-and-research value, keep external compute platform-neutral
+  and opt-in, and stay decoupled from private external repositories. Any optional
+  `s-type = 17` `.dmp` local pre-hook must remain a generic user-configured
+  command with mandatory byte-size, `80`-byte record-count, and SHA-256
+  verification.
+- Preserve fail-closed remote Linux parallel PHITS invariants across
+  `dicomxphits-prepare-linux-bundle`, `run_phits_linux_chunk.py`, and
+  `dicomxphits-ingest-linux-chunks`: require a reusable `gantry_geometry_contract`
+  (reject missing or `v4` contracts) at both bundle export and ingestion;
+  validate chunk IDs, relative paths, seeds, and `no_recycling` bounds before
+  any filesystem write; require a 64-hex `expected_sha256` for any user-private
+  `.tar.gz` runtime archive; require fresh, empty chunk working and output
+  directories (rejecting non-empty directories and symlinks); reject network or
+  FUSE scratch mounts; and enforce v1 uniform `[Importance]` (`imp`) within each
+  beam under `Sumtally` (`isumtally = 2`)—allowing independent uniform `imp`
+  per beam while deferring voxel-wise inverse-variance weighting out of v1.
 
 ## Protected material
 
@@ -28,10 +45,13 @@ Do not add, generate, copy, or commit:
 
 - real-patient DICOM, patient identifiers, or real UIDs;
 - real institution, machine, or facility-specific configuration or calibration;
-- credentials, tokens, passwords, private keys, or populated `.env` files;
+- credentials, tokens, passwords, archive passwords, SSH private keys, or
+  populated `.env` files;
 - official PHITS or RT-PHITS distribution files;
 - original IAEA phase-space or header files;
 - unapproved material from a private repository;
+- cloud project, bucket, or Drive URLs or IDs, personal compliance memos,
+  private email correspondence, or private chat transcripts;
 - local PHITS, Sumtally, phits2dicom, or GPR results; or
 - configuration containing a personal-computer absolute path.
 
@@ -65,11 +85,28 @@ Status reports and completion reports do not need to end with a question.
 
 ## External execution
 
-Run PHITS, Sumtally, ct2phits, phits2dicom, GPR, long Monte Carlo calculations,
-or any workflow using a real DICOM outside this repository only when a human
-explicitly requests that exact execution. Ordinary development, the Dev
-Container, and CI use synthetic data, mocks, and fake runners. Do not install,
-mount, or discover real external tools or datasets on an agent's initiative.
+Installing, acquiring, licensing, or distributing PHITS or RT-PHITS is outside
+the scope of this repository. Run PHITS, Sumtally, ct2phits, phits2dicom, GPR,
+long Monte Carlo calculations, or any workflow using a real DICOM outside this
+repository only when a human explicitly requests that exact execution. Ordinary
+development, the Dev Container, and CI use synthetic data, mocks, and fake
+runners. Do not install, mount, or discover real external tools or datasets on
+an agent's initiative. Never modify, patch, overwrite, delete, or change
+permissions on original files shipped inside an installed PHITS or RT-PHITS
+directory (executables, cross-section data, official documentation, bundled
+scripts, or HU tables), whether locally or on a remote host; any permission
+fix (such as `--fix-permissions`) applies only to a freshly extracted scratch
+runtime archive, never to a pre-installed PHITS tree. Never stop, kill,
+restart, overwrite, or disturb active human-launched external PHITS
+calculations during repository tasks unless a human explicitly requests that
+exact action.
+
+Unmanaged consumer cloud notebooks or drives that cannot pin physical region
+residency or third-party access isolation are not recommended execution or
+distribution targets. Complying with PHITS licensing, third-party access control
+(for example user-managed Linux hosts or region-pinned private VMs with SSH
+key-only login), and export-control or regional residency obligations remains
+solely the operator's responsibility.
 
 ## Inner AI loop
 

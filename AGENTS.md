@@ -13,6 +13,23 @@ Before work, confirm the repository root, branch, status, recent history,
 remote, and tags. Read the files relevant to the task and make the smallest
 in-scope change. Do not alter runtime behavior, public physics, DICOM meaning,
 or protected data unless a human explicitly approves that separate work.
+Installing PHITS or RT-PHITS is outside this repository's scope; never modify,
+patch, overwrite, or delete original files shipped inside an installed PHITS or
+RT-PHITS directory, and never stop, kill, restart, overwrite, or disturb active
+human-launched external PHITS calculations during repository tasks unless a
+human explicitly requests it.
+
+Any new public capability must state its general education-and-research value,
+keep external compute platform-neutral and opt-in, and remain decoupled from
+private external repositories. Unmanaged consumer cloud notebooks or drives
+without pinnable region residency or third-party access isolation are not
+recommended targets; compliance with PHITS licensing, third-party access
+control, and regional residency remains solely the operator's responsibility.
+Preserve fail-closed remote Linux parallel PHITS invariants (reusable
+`gantry_geometry_contract` validation at both export and ingestion, pre-write
+path/ID/seed/`no_recycling` checks, 64-hex `expected_sha256` for any runtime
+archive, fresh empty chunk directories, rejection of network/FUSE scratch
+mounts, and uniform per-beam `[Importance]` under `Sumtally` `isumtally = 2`).
 
 Every direct question to this repository's primary user must present one
 concrete proposal that can be answered with `yes` or `no`, and should end in
