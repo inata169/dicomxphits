@@ -106,3 +106,21 @@ that a Windows-form `safe.directory` entry is `not absolute` is not by itself a
 container startup failure: if Git commands work and `git status --short` is
 clean, no repository repair is required. Do not mass-renormalize the tree just
 to address either display condition.
+
+## Cross-Platform Synthetic Fixtures and External Calculations
+
+- Automated tests stay offline-only with synthetic inputs and fake or mock
+  runners; do not invoke real PHITS binaries, network services, or cloud hosts
+  from the test suite.
+- When writing synthetic executable fixtures on Windows that are exercised by
+  Linux runner permission checks in Ubuntu CI (for example fake PHITS runners),
+  explicitly set POSIX executable bits (such as `chmod 0o755`) so tests remain
+  consistent across Windows and Linux.
+- Installing PHITS or RT-PHITS is outside this repository's scope. Never
+  modify, patch, overwrite, delete, or change permissions on original files
+  shipped inside an installed PHITS or RT-PHITS directory (use
+  `--fix-permissions` only on freshly extracted scratch runtime archives, not
+  on a pre-installed PHITS installation tree).
+- During repository maintenance, documentation updates, or test runs, never
+  stop, kill, restart, overwrite, or disturb active human-launched external
+  PHITS calculations unless a human explicitly requests that exact action.

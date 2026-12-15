@@ -36,6 +36,10 @@ certification software.
 - `pydicom` and `numpy`
 - `pytest` with synthetic DICOM and fake or mock external-tool runners
 - Windows adapters for explicitly authorized local external-tool execution
+- Platform-neutral, opt-in remote Linux parallel PHITS bundle export,
+  standalone chunk runner (`run_phits_linux_chunk.py`), and fail-closed
+  ingestion (`dicomxphits-prepare-linux-bundle`,
+  `dicomxphits-ingest-linux-chunks`)
 - Git feature branches and reviewable pull requests
 
 ## Public Scope and Safety
@@ -47,13 +51,39 @@ certification software.
   plus 40 cm local-VSM geometry and VSM transport constraints authorizes up to
   `40 x 40 cm2` (`[-200.000, +200.000] mm`) in `RELATIVE` mode (`GY` RTDOSE
   blocked until separate model calibration).
+- New public capabilities must explicitly state their general
+  education-and-research value, keep external compute platform-neutral and
+  opt-in, and remain decoupled from private external repositories (any optional
+  `s-type = 17` `.dmp` local pre-hook stays a generic user-configured command
+  with mandatory byte-size, `80`-byte record-count, and SHA-256 checks).
+- Remote Linux parallel PHITS execution enforces fail-closed invariants across
+  export, execution, and ingestion: reusable `gantry_geometry_contract`
+  validation at both bundle export and ingestion (rejecting missing or `v4`
+  contracts), pre-write validation of chunk IDs, relative paths, seeds, and
+  `no_recycling` bounds, mandatory 64-hex `expected_sha256` on user-private
+  `.tar.gz` runtime archives, fresh empty chunk working/output directories
+  (rejecting non-empty directories and symlinks), rejection of network or FUSE
+  scratch mounts, and v1 uniform `[Importance]` (`imp`) within each beam under
+  `Sumtally` (`isumtally = 2`)—allowing independent per-beam uniform `imp`
+  while deferring voxel-wise inverse-variance weighting out of v1.
 - Existing DICOM coordinate, geometry, unit, dose, MU, normalization, and
   physics contracts must not be changed by inference.
 - Real patient DICOM, official PHITS or RT-PHITS distributions, facility data,
-  credentials, personal paths, and real calculation outputs are not tracked.
+  credentials, archive passwords, SSH private keys, cloud project/bucket/Drive
+  URLs or IDs, personal compliance memos, private email correspondence, private
+  chat transcripts, personal paths, and real calculation outputs are not
+  tracked.
 - Ordinary development and CI use only synthetic inputs and mock runners.
+- Installing PHITS or RT-PHITS is outside this repository's scope, and original
+  files shipped inside an installed PHITS or RT-PHITS directory must never be
+  modified, patched, overwritten, or deleted.
 - Real external tools run only for an exact execution explicitly requested by
-  a human and outside the repository.
+  a human and outside the repository; active human-launched PHITS runs must
+  never be stopped, overwritten, or disturbed during repository work.
+- Unmanaged consumer cloud notebooks or drives that cannot pin physical region
+  residency or third-party access isolation are not recommended targets;
+  compliance with PHITS licensing, third-party access control, and regional
+  residency remains solely the operator's responsibility.
 
 ## Development Conventions
 
@@ -86,7 +116,14 @@ certification software.
 
 ## External Contracts
 
-PHITS, RT-PHITS, Sumtally, phits2dicom, and GPR-comparing remain external. This
-repository may validate inputs, prepare workspaces, invoke explicitly approved
-adapters, and record execution metadata, but it does not redistribute those
-tools or claim clinical validation.
+PHITS, RT-PHITS, Sumtally, phits2dicom, and GPR-comparing remain external, and
+installing or modifying an existing PHITS or RT-PHITS installation is outside
+this repository's scope. This repository may validate inputs, prepare
+workspaces or platform-neutral Linux execution bundles, invoke explicitly
+approved adapters without altering original installed PHITS/RT-PHITS files,
+verify chunk provenance and digests on ingestion, and record execution
+metadata, but it does not install or redistribute those tools or claim clinical
+validation. When operators run PHITS on user-managed Linux hosts or
+region-pinned private VMs, SSH key-only access control, runtime licensing
+compliance, and regional data residency remain outside the repository and
+solely under operator responsibility.
