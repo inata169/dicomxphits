@@ -36,6 +36,8 @@ dicomxphits-run-rtdose = "dicomxphits.prepare_rtdose:run_main"
 dicomxphits-fix-rtdose-coordinates = "dicomxphits.fix_coordinates:main"
 dicomxphits-run-gpr-compare = "dicomxphits.run_gpr_compare:main"
 dicomxphits-replace-ct-layer-with-water = "dicomxphits.replace_ct_layer_with_water:main"
+dicomxphits-prepare-linux-bundle = "dicomxphits.remote_linux_parallel:prepare_main"
+dicomxphits-ingest-linux-chunks = "dicomxphits.remote_linux_parallel:ingest_main"
 dicomxphits-gui = "dicomxphits.gui:main"
 
 [tool.pytest.ini_options]

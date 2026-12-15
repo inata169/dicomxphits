@@ -90,7 +90,7 @@ workflow is supported there.
 | Environment | Documented use | Important boundary |
 | --- | --- | --- |
 | Windows host with Python 3.12 | Guided desktop GUI and the public CLI adapters, including the Windows CT2PHITS frontend and explicitly authorized real-tool workflow | The supplied GUI launcher and `RTphits_win.bat` adapter are Windows-only. Licensed external tools and confirmed non-patient inputs remain user-supplied and outside this repository. |
-| Linux or the project Dev Container | Python 3.12 development, synthetic/mock tests, CLI validation, and the public-tree audit | The Dev Container is not a real-tool runtime. It does not support the Windows CT2PHITS frontend or the supplied PowerShell GUI launcher. |
+| Linux or the project Dev Container | Python 3.12 development, synthetic/mock tests, CLI validation, and the public-tree audit; opt-in portable Linux parallel chunk preparation/ingestion CLIs (`dicomxphits-prepare-linux-bundle`, `dicomxphits-ingest-linux-chunks`) for user-managed Linux hosts or region-pinned private cloud VMs | The Dev Container is not a real-tool runtime and does not support the Windows CT2PHITS frontend or PowerShell GUI launcher. Remote Linux chunk execution uses only user-supplied private PHITS 3.37x runtimes; licensing, third-party access isolation, and regional/export-control residency remain operator responsibilities. |
 | GitHub Actions on Ubuntu and Windows | Python 3.12 synthetic/mock compilation, tests, and public-tree validation | CI does not run PHITS, RT-PHITS, CT2PHITS, Sumtally, phits2dicom, GPR, or real DICOM. |
 | macOS | Outside the v1 support range | Package installation or partial Python execution must not be interpreted as support for the guided workflow or external tools. |
 

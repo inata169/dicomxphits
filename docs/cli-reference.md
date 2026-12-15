@@ -378,6 +378,56 @@ The CLI defaults are `3% / 2 mm` with a `10%` cutoff, so criteria must not be
 omitted when reproducing the accepted result. The handoff makes no
 clinical-validity claim.
 
+## Remote Linux Parallel Execution (Opt-In)
+
+For high-statistics 3D-CRT studies on user-managed Linux workstations or
+region-pinned private cloud VMs, two opt-in CLIs export a portable Linux
+execution bundle and verify returned worker chunks fail-closed before host
+`Sumtally` and `phits2dicom` RT Dose export:
+
+```powershell
+dicomxphits-prepare-linux-bundle `
+  --workspace-root "C:\outside-repo\dicomxphits-work\case-id" `
+  --output-dir "C:\outside-repo\linux-bundle" `
+  --chunk-count 4 `
+  --omp-threads 16 `
+  --imp 1
+```
+
+Each exported bundle uses POSIX LF line endings, relative `infl:{...}`
+includes, distinct positive 31-bit `rseed` values, isolated `run_XX/` output
+folders, self-hashed `remote_linux_chunk_plan_manifest.json`, and the
+standalone local-disk worker runner `run_phits_linux_chunk.py`. On each Linux
+worker (local scratch disk only; network/FUSE mounts fail closed):
+
+```bash
+python3 run_phits_linux_chunk.py \
+  --bundle-dir /path/to/linux-bundle \
+  --chunk-id chunk_01 \
+  --work-dir /tmp/phits_work \
+  --output-root /path/to/returned_chunks \
+  --phits-root /path/to/phits \
+  --phits-executable /path/to/phits/bin/phits_lin_openmp
+```
+
+Return compact outputs (`phits.out`, tallies, and `chunk_execution_receipt.json`)
+and verify them fail-closed on the host (`lost_particles == 0`,
+`geometry_recovering == 0`, `unrecovered_errors == 0`, matching digests, and
+uniform `[Importance]` per beam under v1 `isumtally = 2`):
+
+```powershell
+dicomxphits-ingest-linux-chunks `
+  --plan-manifest "C:\outside-repo\linux-bundle\remote_linux_chunk_plan_manifest.json" `
+  --returned-root "C:\outside-repo\returned_chunks" `
+  --output-dir "C:\outside-repo\ingested_chunks" `
+  --workspace-root "C:\outside-repo\dicomxphits-work\case-id"
+```
+
+Operators supply their own licensed Linux PHITS 3.37x runtime and remain
+responsible for third-party access isolation, regional/export-control
+residency, and confirmed non-patient inputs. Uncalibrated and local VSM
+workspaces remain strictly `RELATIVE` only.
+
 ## Advanced and Maintenance Commands
 
 `dicomxphits-prepare-ct-calibration` prepares the explicit CT calibration
