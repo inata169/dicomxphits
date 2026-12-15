@@ -14,6 +14,12 @@ from typing import Any
 
 import pytest
 
+from dicomxphits.gantry_geometry import (
+    CURRENT_GANTRY_GEOMETRY_CONTRACT,
+    GANTRY_GEOMETRY_CONTRACT_FIELD,
+    LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT,
+    PREVIOUS_GANTRY_GEOMETRY_CONTRACT,
+)
 from dicomxphits.local_vsm_source import (
     LOCAL_VSM_SOURCE_METADATA_FIELD,
     VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH,
@@ -116,6 +122,7 @@ def _build_synthetic_workspace(
     uncalibrated: bool = False,
     segment_ids: tuple[str, ...] = ("seg_b0001_s0000",),
     extra_template_line: str = "",
+    gantry_geometry_contract: str | None = "DEFAULT",
 ) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     _write_lf(root / "CTusrparam.dat", " $ synthetic usrparam\n")
@@ -153,6 +160,15 @@ def _build_synthetic_workspace(
     gen_summary: dict[str, Any] = {
         "segment_runtime": {"maxcas": 1_000_000, "maxbch": 10, "omp_threads": 8},
     }
+    if gantry_geometry_contract == "DEFAULT":
+        resolved_contract: str | None = (
+            LOCAL_VSM_GANTRY_GEOMETRY_CONTRACT if vsm else CURRENT_GANTRY_GEOMETRY_CONTRACT
+        )
+    else:
+        resolved_contract = gantry_geometry_contract
+    if resolved_contract is not None:
+        seg_manifest[GANTRY_GEOMETRY_CONTRACT_FIELD] = resolved_contract
+        gen_summary[GANTRY_GEOMETRY_CONTRACT_FIELD] = resolved_contract
 
     dump_bytes = b"A" * (VSM_RECORD_BYTES * 200_000_000 // 1_000_000)  # 200 records = 16,000 bytes
     if vsm:
@@ -952,3 +968,44 @@ def test_runtime_archive_requires_expected_sha256(tmp_path: Path) -> None:
     assert res.returncode != 0
     assert "64-hex expected_sha256" in res.stderr
     assert not (work_dir / "chunk_01" / "_phits_runtime").exists()
+
+
+def test_bundle_export_and_ingestion_reject_obsolete_or_missing_gantry_geometry_contract(
+    tmp_path: Path,
+) -> None:
+    ws_missing = tmp_path / "ws_missing_contract"
+    _build_synthetic_workspace(ws_missing, gantry_geometry_contract=None)
+    bundle_missing = tmp_path / "bundle_missing_contract"
+    with pytest.raises(RemoteLinuxParallelError, match="v5 collimator"):
+        prepare_remote_linux_bundle(workspace_root=ws_missing, output_dir=bundle_missing, chunk_count=1)
+    assert not bundle_missing.exists()
+
+    ws_v4 = tmp_path / "ws_v4_contract"
+    _build_synthetic_workspace(ws_v4, gantry_geometry_contract=PREVIOUS_GANTRY_GEOMETRY_CONTRACT)
+    bundle_v4 = tmp_path / "bundle_v4_contract"
+    with pytest.raises(RemoteLinuxParallelError, match="v5 collimator"):
+        prepare_remote_linux_bundle(workspace_root=ws_v4, output_dir=bundle_v4, chunk_count=1)
+    assert not bundle_v4.exists()
+
+    ws_ok = tmp_path / "ws_ok"
+    _build_synthetic_workspace(ws_ok)
+    bundle_ok = tmp_path / "bundle_ok"
+    prepare_remote_linux_bundle(workspace_root=ws_ok, output_dir=bundle_ok, chunk_count=1)
+    plan_file = bundle_ok / CHUNK_PLAN_FILENAME
+    for bad_contract in (PREVIOUS_GANTRY_GEOMETRY_CONTRACT, None):
+        tampered = json.loads(plan_file.read_text(encoding="utf-8"))
+        if bad_contract is None:
+            tampered["source_provenance"].pop(GANTRY_GEOMETRY_CONTRACT_FIELD, None)
+        else:
+            tampered["source_provenance"][GANTRY_GEOMETRY_CONTRACT_FIELD] = bad_contract
+        tampered["integrity"]["manifest_sha256"] = compute_manifest_sha256(tampered)
+        _write_lf(plan_file, json.dumps(tampered, indent=2) + "\n")
+        with pytest.raises(RemoteLinuxParallelError, match="gantry_geometry_contract"):
+            validate_chunk_plan_manifest(tampered)
+        with pytest.raises(RemoteLinuxParallelError, match="gantry_geometry_contract"):
+            ingest_remote_linux_chunks(
+                plan_manifest_path=plan_file,
+                returned_root=tmp_path / "empty_ret",
+                output_dir=tmp_path / "ing_bad_contract",
+                workspace_root=ws_ok,
+            )

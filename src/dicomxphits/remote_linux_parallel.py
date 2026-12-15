@@ -17,6 +17,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Collection, Mapping, Sequence
 
 from dicomxphits.ct_material_optimization import parse_ct_universe_entries
+from dicomxphits.gantry_geometry import (
+    CURRENT_GANTRY_GEOMETRY_CONTRACT,
+    GANTRY_GEOMETRY_CONTRACT_FIELD,
+    GantryGeometryContractError,
+    LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS,
+    REUSABLE_GANTRY_GEOMETRY_CONTRACTS,
+    require_reusable_gantry_geometry_contract,
+)
 from dicomxphits.local_vsm_source import (
     LOCAL_VSM_SOURCE_METADATA_FIELD,
     VSM_MANIFEST_SNAPSHOT_RELATIVE_PATH,
@@ -424,6 +432,26 @@ def verify_vsm_dump_file(
     }
 
 
+def _require_consistent_gantry_geometry_contract(
+    contract: Any,
+    *,
+    source_mode: str,
+) -> str:
+    if contract not in REUSABLE_GANTRY_GEOMETRY_CONTRACTS:
+        raise RemoteLinuxParallelError(
+            "Unsupported or obsolete gantry_geometry_contract; prepare a new v5/local-VSM workspace"
+        )
+    if source_mode == "local_vsm_handoff_v1" and contract not in LOCAL_VSM_GANTRY_GEOMETRY_CONTRACTS:
+        raise RemoteLinuxParallelError(
+            "local_vsm_handoff_v1 requires a local VSM gantry_geometry_contract"
+        )
+    if source_mode == "public_6mv" and contract != CURRENT_GANTRY_GEOMETRY_CONTRACT:
+        raise RemoteLinuxParallelError(
+            "public_6mv requires current v5 gantry_geometry_contract"
+        )
+    return str(contract)
+
+
 def _validate_runtime_archive_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, Mapping):
         raise RemoteLinuxParallelError("runtime_archive must be a JSON object")
@@ -520,6 +548,10 @@ def validate_chunk_plan_manifest(
     source_mode = prov.get("source_mode")
     if source_mode not in {"public_6mv", "local_vsm_handoff_v1"}:
         raise RemoteLinuxParallelError("Unsupported source_provenance.source_mode")
+    _require_consistent_gantry_geometry_contract(
+        prov.get(GANTRY_GEOMETRY_CONTRACT_FIELD),
+        source_mode=source_mode,
+    )
 
     vsm_dump_seed: int | None = None
     vsm_histories: int | None = None
@@ -1206,6 +1238,18 @@ def prepare_remote_linux_bundle(
     source_mode = "local_vsm_handoff_v1" if vsm_prov is not None else "public_6mv"
     if source_mode == "local_vsm_handoff_v1" and dose_cal_mode != "RELATIVE":
         raise RemoteLinuxParallelError("local_vsm_handoff_v1 workspaces must remain RELATIVE")
+    try:
+        geometry_contract = require_reusable_gantry_geometry_contract(seg_manifest)
+    except GantryGeometryContractError as exc:
+        raise RemoteLinuxParallelError(str(exc)) from exc
+    if (
+        GANTRY_GEOMETRY_CONTRACT_FIELD in gen_summary
+        and gen_summary.get(GANTRY_GEOMETRY_CONTRACT_FIELD) != geometry_contract
+    ):
+        raise RemoteLinuxParallelError(
+            "phits_generation_summary.json gantry_geometry_contract disagrees with segment_manifest.json"
+        )
+    _require_consistent_gantry_geometry_contract(geometry_contract, source_mode=source_mode)
 
     runtime_spec = _validate_runtime_archive_spec(runtime_archive) if runtime_archive is not None else None
     if bundle_id is not None and (not isinstance(bundle_id, str) or _SAFE_ID_RE.fullmatch(bundle_id) is None):
@@ -1402,6 +1446,7 @@ def prepare_remote_linux_bundle(
         "segment_manifest_sha256": seg_manifest_digest,
         "dose_calibration_mode": dose_cal_mode,
         "source_mode": source_mode,
+        GANTRY_GEOMETRY_CONTRACT_FIELD: geometry_contract,
     }
     if vsm_prov is not None:
         source_provenance.update(vsm_prov)
@@ -1466,6 +1511,14 @@ def ingest_remote_linux_chunks(
         if segment_manifest_sha256(seg_manifest) != prov["segment_manifest_sha256"]:
             raise RemoteLinuxParallelError(
                 "Workspace segment_manifest.json does not match chunk plan segment_manifest_sha256"
+            )
+        try:
+            ws_contract = require_reusable_gantry_geometry_contract(seg_manifest)
+        except GantryGeometryContractError as exc:
+            raise RemoteLinuxParallelError(str(exc)) from exc
+        if ws_contract != prov[GANTRY_GEOMETRY_CONTRACT_FIELD]:
+            raise RemoteLinuxParallelError(
+                "Workspace gantry_geometry_contract does not match chunk plan provenance"
             )
         cal_status = workspace_dose_calibration_status(ws_root, seg_manifest)
         ws_mode = "GY" if cal_status.get("absolute_dose_calibrated") is True else "RELATIVE"
@@ -1584,6 +1637,7 @@ def ingest_remote_linux_chunks(
         "dose_calibration_mode": prov["dose_calibration_mode"],
         "absolute_dose_calibrated": prov["dose_calibration_mode"] == "GY",
         "source_mode": prov["source_mode"],
+        GANTRY_GEOMETRY_CONTRACT_FIELD: prov[GANTRY_GEOMETRY_CONTRACT_FIELD],
         "allow_partial": allow_partial,
         "missing_chunk_ids": missing_chunks,
         "segments": segment_summaries,
