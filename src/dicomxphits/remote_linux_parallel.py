@@ -432,9 +432,10 @@ def _validate_runtime_archive_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         raise RemoteLinuxParallelError("runtime_archive.archive_filename must be a safe basename")
     if not archive_name.endswith((".tar.gz", ".tgz")):
         raise RemoteLinuxParallelError("runtime_archive.archive_filename must end with .tar.gz or .tgz")
-    expected_sha = spec.get("expected_sha256")
-    if expected_sha is not None:
-        _require_sha256(expected_sha, label="runtime_archive.expected_sha256")
+    expected_sha = _require_sha256(
+        spec.get("expected_sha256"),
+        label="runtime_archive.expected_sha256",
+    )
     target_os = spec.get("target_os")
     if not isinstance(target_os, str) or not target_os.strip():
         raise RemoteLinuxParallelError("runtime_archive.target_os must be a non-empty string")
@@ -447,15 +448,13 @@ def _validate_runtime_archive_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         label="runtime_archive.executable_relpath",
         allow_runtime_executable=True,
     )
-    result = {
+    return {
         "archive_filename": archive_name,
+        "expected_sha256": expected_sha,
         "target_os": target_os.strip(),
         "phits_version_series": EXPECTED_PHITS_VERSION_SERIES,
         "executable_relpath": exec_rel,
     }
-    if expected_sha is not None:
-        result["expected_sha256"] = expected_sha
-    return result
 
 
 def validate_chunk_plan_manifest(
@@ -890,9 +889,11 @@ def _verify_local_disk_mount(work_dir: Path, proc_mounts_path: Path | None = Non
         raise RuntimeError(f"Execution directory {{target!r}} must reside on local disk, got {{best_fs!r}}")
 
 
-def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path, expected_sha256: str | None) -> str:
+def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path, expected_sha256: Any) -> str:
+    if not isinstance(expected_sha256, str) or re.fullmatch(r"[0-9a-f]{{64}}", expected_sha256) is None:
+        raise RuntimeError("Runtime archive requires a 64-hex expected_sha256 digest")
     actual_sha = _sha256(archive_path)
-    if expected_sha256 is not None and actual_sha != expected_sha256:
+    if actual_sha != expected_sha256:
         raise RuntimeError(f"Runtime archive SHA-256 mismatch: expected {{expected_sha256}}, got {{actual_sha}}")
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest_dir.resolve()
@@ -1004,7 +1005,24 @@ def main(argv: list[str] | None = None) -> int:
 
     work_root = args.work_dir.resolve()
     _verify_local_disk_mount(work_root, args.proc_mounts)
-    chunk_work = work_root / chunk["chunk_id"]
+    chunk_id_str = str(chunk["chunk_id"])
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}", chunk_id_str) is None:
+        raise RuntimeError(f"Invalid chunk_id in plan: {{chunk_id_str!r}}")
+    chunk_work = (work_root / chunk_id_str).resolve()
+    chunk_work.relative_to(work_root)
+    if chunk_work.exists():
+        if chunk_work.is_symlink() or not chunk_work.is_dir() or any(chunk_work.iterdir()):
+            raise RuntimeError(
+                f"Chunk working directory must be empty or nonexistent to prevent stale output reuse: {{chunk_work}}"
+            )
+    out_root = args.output_root.resolve()
+    out_dir = (out_root / chunk["output_dir"]).resolve()
+    out_dir.relative_to(out_root)
+    if out_dir.exists():
+        if out_dir.is_symlink() or not out_dir.is_dir() or any(out_dir.iterdir()):
+            raise RuntimeError(
+                f"Chunk output directory must be empty or nonexistent to prevent stale output reuse: {{out_dir}}"
+            )
     chunk_work.mkdir(parents=True, exist_ok=True)
 
     runtime_archive_sha: str | None = None
@@ -1015,7 +1033,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(runtime_spec, dict):
             raise RuntimeError("Plan manifest lacks runtime_archive metadata")
         expected_arch_sha = runtime_spec.get("expected_sha256")
-        runtime_dir = work_root / "_phits_runtime"
+        runtime_dir = chunk_work / "_phits_runtime"
         runtime_archive_sha = _safe_extract_tar_gz(args.runtime_archive.resolve(), runtime_dir, expected_arch_sha)
         phits_root = phits_root or runtime_dir
         if phits_exe is None:
@@ -1077,8 +1095,6 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("PHITS completed without writing phits.out")
     diag = _parse_geometry_diagnostics(phits_out)
 
-    out_dir = (args.output_root.resolve() / chunk["output_dir"]).resolve()
-    out_dir.relative_to(args.output_root.resolve())
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tally_hashes: dict[str, str] = {{}}
@@ -1146,13 +1162,12 @@ def _load_json_dict(path: Path, *, label: str) -> dict[str, Any]:
     return data
 
 
-def _copy_sanitized_text_asset(src: Path, dst: Path, *, label: str) -> None:
+def _read_sanitized_text_asset(src: Path, *, label: str) -> str:
     if src.is_symlink() or not src.is_file():
         raise RemoteLinuxParallelError(f"Required CT asset missing or symlink: {label}")
-    text = src.read_text(encoding="utf-8")
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = src.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
     validate_no_forbidden_content(normalized, label=label)
-    write_text(dst, normalized)
+    return normalized
 
 
 def prepare_remote_linux_bundle(
@@ -1193,20 +1208,20 @@ def prepare_remote_linux_bundle(
         raise RemoteLinuxParallelError("local_vsm_handoff_v1 workspaces must remain RELATIVE")
 
     runtime_spec = _validate_runtime_archive_spec(runtime_archive) if runtime_archive is not None else None
+    if bundle_id is not None and (not isinstance(bundle_id, str) or _SAFE_ID_RE.fullmatch(bundle_id) is None):
+        raise RemoteLinuxParallelError(f"Invalid bundle_id: {bundle_id!r}")
 
-    out_root.mkdir(parents=True, exist_ok=True)
-    assets_out = out_root / "assets"
-    assets_out.mkdir(parents=True, exist_ok=True)
-    exported_assets: list[str] = []
-    for asset_name in CT_ASSET_NAMES:
-        _copy_sanitized_text_asset(ws_root / asset_name, assets_out / asset_name, label=asset_name)
-        exported_assets.append(asset_name)
+    sanitized_assets: dict[str, str] = {
+        asset_name: _read_sanitized_text_asset(ws_root / asset_name, label=asset_name)
+        for asset_name in CT_ASSET_NAMES
+    }
     spectrum_src = ws_root / PUBLIC_SPECTRUM_NAME
     if source_mode == "public_6mv" and spectrum_src.is_file():
-        _copy_sanitized_text_asset(spectrum_src, assets_out / PUBLIC_SPECTRUM_NAME, label=PUBLIC_SPECTRUM_NAME)
-        exported_assets.append(PUBLIC_SPECTRUM_NAME)
-
-    ct_universe_text = (assets_out / "CTuniverse.inp").read_text(encoding="utf-8")
+        sanitized_assets[PUBLIC_SPECTRUM_NAME] = _read_sanitized_text_asset(
+            spectrum_src, label=PUBLIC_SPECTRUM_NAME
+        )
+    exported_assets = list(sanitized_assets)
+    ct_universe_text = sanitized_assets["CTuniverse.inp"]
 
     runtime_defaults = gen_summary.get("segment_runtime", {})
     default_maxcas = maxcas if maxcas is not None else int(runtime_defaults.get("maxcas") or 1_000_000)
@@ -1225,7 +1240,7 @@ def prepare_remote_linux_bundle(
             seg_rec = _resolve_segment_record(seg_manifest, segment_id=raw_spec.get("segment_id"))
             specs_to_build.append(
                 {
-                    "chunk_id": str(raw_spec.get("chunk_id") or f"chunk_{idx:02d}"),
+                    "chunk_id": f"chunk_{idx:02d}" if raw_spec.get("chunk_id") is None else str(raw_spec.get("chunk_id")),
                     "segment_id": str(seg_rec["segment_id"]),
                     "segment_rec": seg_rec,
                     "rseed": raw_spec.get("rseed"),
@@ -1233,7 +1248,7 @@ def prepare_remote_linux_bundle(
                     "maxbch": raw_spec.get("maxbch", default_maxbch),
                     "omp_threads": raw_spec.get("omp_threads", omp_threads),
                     "imp": raw_spec.get("imp", imp),
-                    "output_dir": str(raw_spec.get("output_dir") or f"run_{idx:02d}"),
+                    "output_dir": f"run_{idx:02d}" if raw_spec.get("output_dir") is None else str(raw_spec.get("output_dir")),
                 }
             )
     else:
@@ -1256,10 +1271,32 @@ def prepare_remote_linux_bundle(
                 }
             )
 
+    seen_chunk_ids: set[str] = set()
+    seen_output_dirs: set[str] = set()
     forbidden_seeds: set[int] = {vsm_prov["vsm_dump_seed"]} if vsm_prov is not None else set()
     for item in specs_to_build:
+        cid = item["chunk_id"]
+        if not isinstance(cid, str) or _SAFE_ID_RE.fullmatch(cid) is None or cid in seen_chunk_ids:
+            raise RemoteLinuxParallelError(f"Duplicate or invalid chunk_id: {cid!r}")
+        seen_chunk_ids.add(cid)
+        out_rel = validate_safe_relative_posix_path(item["output_dir"], label=f"[{cid}] output_dir")
+        if out_rel in seen_output_dirs:
+            raise RemoteLinuxParallelError(f"[{cid}] Colliding output_dir: {out_rel!r}")
+        seen_output_dirs.add(out_rel)
+        item["output_dir"] = out_rel
+
+        c_maxcas = _require_non_bool_int(item["maxcas"], label=f"[{cid}] maxcas", minimum=1)
+        c_maxbch = _require_non_bool_int(item["maxbch"], label=f"[{cid}] maxbch", minimum=1)
+        _require_non_bool_int(item["omp_threads"], label=f"[{cid}] omp_threads", minimum=1)
+        _require_non_bool_int(item["imp"], label=f"[{cid}] imp", minimum=1)
+        if vsm_prov is not None and c_maxcas * c_maxbch > vsm_prov["vsm_histories"]:
+            raise RemoteLinuxParallelError(
+                f"[{cid}] Requested histories ({c_maxcas * c_maxbch}) exceed non-recycling VSM histories ({vsm_prov['vsm_histories']})"
+            )
         if item["rseed"] is not None:
-            rs = _require_non_bool_int(item["rseed"], label=f"[{item['chunk_id']}] rseed", minimum=1)
+            rs = _require_non_bool_int(item["rseed"], label=f"[{cid}] rseed", minimum=1)
+            if rs > 2**31 - 1:
+                raise RemoteLinuxParallelError(f"[{cid}] rseed exceeds 31-bit integer range")
             if rs in forbidden_seeds:
                 raise RemoteLinuxParallelError(f"Duplicate or dump-colliding rseed: {rs}")
             forbidden_seeds.add(rs)
@@ -1276,7 +1313,7 @@ def prepare_remote_linux_bundle(
                 item["rseed"] = next(auto_iter)
 
     template_cache: dict[str, str] = {}
-    chunk_entries: list[dict[str, Any]] = []
+    rendered_chunks: list[tuple[str, str, dict[str, Any]]] = []
     all_imps: set[int] = set()
     ct_cells: list[int] = []
     for item in specs_to_build:
@@ -1289,7 +1326,7 @@ def prepare_remote_linux_bundle(
                 raise RemoteLinuxParallelError(f"Segment PHITS input missing: {seg_inp_rel}")
             template_cache[seg_id] = seg_inp_path.read_text(encoding="utf-8")
 
-        c_imp = _require_non_bool_int(item["imp"], label=f"[{item['chunk_id']}] imp", minimum=1)
+        c_imp = int(item["imp"])
         all_imps.add(c_imp)
         _, ct_cells = render_uniform_ct_importance_block(ct_universe_text, c_imp)
         rendered_inp = sanitize_and_render_chunk_phits_input(
@@ -1303,26 +1340,45 @@ def prepare_remote_linux_bundle(
             allowed_assets=exported_assets,
             dump_filename=vsm_prov["vsm_dump"]["dump_filename"] if vsm_prov is not None else None,
         )
-        input_relpath = f"chunks/{item['chunk_id']}/phits.inp"
-        write_text(out_root / input_relpath, rendered_inp)
-        chunk_entries.append(
-            {
-                "chunk_id": item["chunk_id"],
-                "segment_id": seg_id,
-                "rseed": int(item["rseed"]),
-                "maxcas": int(item["maxcas"]),
-                "maxbch": int(item["maxbch"]),
-                "omp_threads": int(item["omp_threads"]),
-                "imp": c_imp,
-                "output_dir": validate_safe_relative_posix_path(item["output_dir"], label="output_dir"),
-                "input_relpath": input_relpath,
-                "expected_tallies": [
-                    "deposit-target-3D.out",
-                    "deposit-target-3D_err.out",
-                    "deposit-pdd.out",
-                ],
-            }
+        input_relpath = validate_safe_relative_posix_path(
+            f"chunks/{item['chunk_id']}/phits.inp",
+            label="input_relpath",
         )
+        rendered_chunks.append(
+            (
+                input_relpath,
+                rendered_inp,
+                {
+                    "chunk_id": item["chunk_id"],
+                    "segment_id": seg_id,
+                    "rseed": int(item["rseed"]),
+                    "maxcas": int(item["maxcas"]),
+                    "maxbch": int(item["maxbch"]),
+                    "omp_threads": int(item["omp_threads"]),
+                    "imp": c_imp,
+                    "output_dir": item["output_dir"],
+                    "input_relpath": input_relpath,
+                    "expected_tallies": [
+                        "deposit-target-3D.out",
+                        "deposit-target-3D_err.out",
+                        "deposit-pdd.out",
+                    ],
+                },
+            )
+        )
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    assets_out = out_root / "assets"
+    assets_out.mkdir(parents=True, exist_ok=True)
+    for asset_name, normalized_text in sanitized_assets.items():
+        write_text(assets_out / asset_name, normalized_text)
+
+    chunk_entries: list[dict[str, Any]] = []
+    for input_relpath, rendered_inp, entry in rendered_chunks:
+        dest_path = (out_root / input_relpath).resolve()
+        dest_path.relative_to(out_root)
+        write_text(dest_path, rendered_inp)
+        chunk_entries.append(entry)
 
     runner_path = out_root / RUNNER_SCRIPT_FILENAME
     write_text(runner_path, render_linux_chunk_runner_script())

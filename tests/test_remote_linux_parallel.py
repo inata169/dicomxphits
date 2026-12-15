@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -237,6 +238,8 @@ def _create_fake_phits_executable(path: Path) -> None:
         "(cwd / 'phits.out').write_text(phits_out, encoding='utf-8')\n"
     )
     _write_lf(path, code)
+    if os.name != "nt":
+        path.chmod(path.stat().st_mode | 0o755)
 
 
 def _create_tar_gz(archive_path: Path, files: dict[str, bytes]) -> str:
@@ -764,3 +767,188 @@ def test_multi_beam_distinct_imp_and_cli_entrypoints(
             output_dir=tmp_path / "ing_bad_cal",
             workspace_root=ws_single,
         )
+
+
+def test_runner_rejects_stale_working_dir_and_stale_output_dir(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_stale"
+    _build_synthetic_workspace(ws)
+    bundle1 = tmp_path / "bundle1"
+    bundle2 = tmp_path / "bundle2"
+    prepare_remote_linux_bundle(workspace_root=ws, output_dir=bundle1, chunk_count=1, maxcas=10, maxbch=1)
+    prepare_remote_linux_bundle(workspace_root=ws, output_dir=bundle2, chunk_count=1, maxcas=20, maxbch=1)
+
+    fake_phits = tmp_path / "fake_phits.py"
+    _create_fake_phits_executable(fake_phits)
+    noop_phits = tmp_path / "noop_phits.py"
+    _write_lf(noop_phits, "import sys\n_ = sys.stdin.read()\n")
+    if os.name != "nt":
+        noop_phits.chmod(noop_phits.stat().st_mode | 0o755)
+
+    work_dir = tmp_path / "shared_work"
+    ret1 = tmp_path / "ret1"
+    res1 = subprocess.run(
+        [
+            sys.executable,
+            str(bundle1 / RUNNER_SCRIPT_FILENAME),
+            "--bundle-dir",
+            str(bundle1),
+            "--chunk-id",
+            "chunk_01",
+            "--work-dir",
+            str(work_dir),
+            "--output-root",
+            str(ret1),
+            "--phits-root",
+            str(tmp_path),
+            "--phits-executable",
+            str(fake_phits),
+            "--skip-ldd-check",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    # Reusing the same --work-dir for bundle2's chunk_01 must fail closed before launching PHITS
+    ret2 = tmp_path / "ret2"
+    res2 = subprocess.run(
+        [
+            sys.executable,
+            str(bundle2 / RUNNER_SCRIPT_FILENAME),
+            "--bundle-dir",
+            str(bundle2),
+            "--chunk-id",
+            "chunk_01",
+            "--work-dir",
+            str(work_dir),
+            "--output-root",
+            str(ret2),
+            "--phits-root",
+            str(tmp_path),
+            "--phits-executable",
+            str(noop_phits),
+            "--skip-ldd-check",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode != 0
+    assert "must be empty or nonexistent" in res2.stderr
+    assert not (ret2 / "run_01" / CHUNK_RECEIPT_FILENAME).exists()
+
+    # Reusing the same --output-root (with a fresh --work-dir) must also fail closed
+    res3 = subprocess.run(
+        [
+            sys.executable,
+            str(bundle2 / RUNNER_SCRIPT_FILENAME),
+            "--bundle-dir",
+            str(bundle2),
+            "--chunk-id",
+            "chunk_01",
+            "--work-dir",
+            str(tmp_path / "fresh_work"),
+            "--output-root",
+            str(ret1),
+            "--phits-root",
+            str(tmp_path),
+            "--phits-executable",
+            str(noop_phits),
+            "--skip-ldd-check",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res3.returncode != 0
+    assert "must be empty or nonexistent" in res3.stderr
+
+
+def test_bundle_export_rejects_traversal_chunk_id_before_writing(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_trav"
+    _build_synthetic_workspace(ws)
+    bundle = tmp_path / "bundle_trav"
+    escaped = tmp_path / "escaped_chunk"
+
+    with pytest.raises(RemoteLinuxParallelError, match="chunk_id"):
+        prepare_remote_linux_bundle(
+            workspace_root=ws,
+            output_dir=bundle,
+            chunks_spec=[
+                {"chunk_id": "../../escaped_chunk", "segment_id": "seg_b0001_s0000", "rseed": 42}
+            ],
+        )
+
+    assert not escaped.exists()
+    assert not bundle.exists()
+
+
+def test_runtime_archive_requires_expected_sha256(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_arch"
+    _build_synthetic_workspace(ws)
+    fake_phits_src = tmp_path / "fake_phits_src.py"
+    _create_fake_phits_executable(fake_phits_src)
+    archive_path = tmp_path / "phits337_ubuntu24.tar.gz"
+    archive_sha = _create_tar_gz(
+        archive_path,
+        {"bin/phits_fake.py": fake_phits_src.read_bytes()},
+    )
+
+    with pytest.raises(RemoteLinuxParallelError, match="expected_sha256"):
+        prepare_remote_linux_bundle(
+            workspace_root=ws,
+            output_dir=tmp_path / "bundle_no_sha",
+            chunk_count=1,
+            runtime_archive={
+                "archive_filename": "phits337_ubuntu24.tar.gz",
+                "target_os": "ubuntu_24_04",
+                "phits_version_series": "3.37",
+                "executable_relpath": "bin/phits_fake.py",
+            },
+        )
+
+    # Even if a manifest is tampered and re-hashed to drop expected_sha256, runner refuses extraction
+    bundle = tmp_path / "bundle_tampered"
+    prepare_remote_linux_bundle(
+        workspace_root=ws,
+        output_dir=bundle,
+        chunk_count=1,
+        runtime_archive={
+            "archive_filename": "phits337_ubuntu24.tar.gz",
+            "expected_sha256": archive_sha,
+            "target_os": "ubuntu_24_04",
+            "phits_version_series": "3.37",
+            "executable_relpath": "bin/phits_fake.py",
+        },
+    )
+    plan_file = bundle / CHUNK_PLAN_FILENAME
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    del plan["runtime_archive"]["expected_sha256"]
+    plan["integrity"]["manifest_sha256"] = compute_manifest_sha256(plan)
+    _write_lf(plan_file, json.dumps(plan, indent=2) + "\n")
+
+    work_dir = tmp_path / "work_no_sha"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(bundle / RUNNER_SCRIPT_FILENAME),
+            "--bundle-dir",
+            str(bundle),
+            "--chunk-id",
+            "chunk_01",
+            "--work-dir",
+            str(work_dir),
+            "--output-root",
+            str(tmp_path / "ret_no_sha"),
+            "--runtime-archive",
+            str(archive_path),
+            "--skip-ldd-check",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "64-hex expected_sha256" in res.stderr
+    assert not (work_dir / "chunk_01" / "_phits_runtime").exists()
